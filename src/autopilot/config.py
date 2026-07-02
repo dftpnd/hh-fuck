@@ -59,6 +59,8 @@ class SiteConfig(BaseModel):
     name: str
     chat_poll_seconds: int = 30
     listings_poll_seconds: int = 300
+    # Цикл: чат (обработать всё) → отклики в течение этого окна → снова чат.
+    listings_window_seconds: int = 1800  # ~30 мин на отклики между обходами чата
     # При старте один раз выйти из чатов с отказом и старше 1 месяца (очистка списка).
     chat_cleanup_on_start: bool = True
     # chat_url и selectors нужны обобщённому ExampleSiteAdapter. Выделенные

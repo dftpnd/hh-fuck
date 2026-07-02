@@ -20,6 +20,7 @@ class ChatMessage:
     author: str
     text: str
     today: bool = True  # получено сегодня (по разделителю дат в переписке)
+    recent: bool = True  # получено за последние 2 дня (сегодня/вчера)
 
 
 @dataclass(slots=True)
@@ -68,6 +69,9 @@ class SiteAdapter(Protocol):
     async def chat_list_entries(self) -> list[ChatEntry]: ...
     # Выйти из диалога по его id (открывает его и повторяет флоу leave_chat).
     async def leave_chat_by_id(self, chat_id: str) -> None: ...
+    # Пройти список сверху вниз и выйти из всех отказов + чатов старше max_age_days,
+    # кликая по видимым ячейкам (без прыжков наверх). Возвращает {'left','failed'}.
+    async def leave_stale_chats(self, max_age_days: int) -> dict: ...
 
     # --- объявления ---
     async def open_listings(self) -> None: ...

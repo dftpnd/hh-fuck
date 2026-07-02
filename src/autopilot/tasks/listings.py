@@ -46,14 +46,15 @@ class ListingHunter:
             return any(k.lower() in text for k in self._flt.include_keywords)
         return True
 
-    async def run_once(self) -> None:
+    async def run_once(self) -> int:
+        """Один проход по выдаче: до max_per_run откликов. Возвращает число откликов."""
         await self._adapter.open_listings()
         listings = await self._adapter.read_listings()
         logger.info("Вакансий в выдаче: {}", len(listings))
 
         if self._store.applied_today() >= self._flt.daily_limit:
             logger.info("Дневной лимит откликов достигнут ({}).", self._flt.daily_limit)
-            return
+            return 0
 
         handled = 0
         for listing in listings:
@@ -88,6 +89,7 @@ class ListingHunter:
             await self._pace()
 
         logger.info("Проход завершён. Обработано: {}. История: {}", handled, self._store.stats())
+        return handled
 
     async def _handle_one(self, listing: Listing) -> None:
         # Открываем вакансию в новой вкладке и читаем полное описание.

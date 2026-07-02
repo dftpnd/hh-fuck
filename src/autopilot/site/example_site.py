@@ -59,6 +59,9 @@ class ExampleSiteAdapter:
     async def leave_chat_by_id(self, chat_id: str) -> None:  # noqa: D401 — не поддержано
         logger.info("example: leave_chat_by_id не поддержан — пропуск")
 
+    async def leave_stale_chats(self, max_age_days: int) -> dict:  # noqa: D401 — не поддержано
+        return {"left": 0, "failed": 0}
+
     # --- объявления ---
     async def open_listings(self) -> None:
         await self._page.goto(self._cfg.listings_url, wait_until="domcontentloaded")

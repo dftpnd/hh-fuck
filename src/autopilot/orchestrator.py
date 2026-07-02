@@ -1,10 +1,8 @@
-"""Сборка компонентов и планировщик проходов."""
+"""Сборка компонентов и цикл проходов (чат → отклики → чат …)."""
 from __future__ import annotations
 
 import asyncio
-from datetime import datetime, timedelta
 
-from apscheduler.schedulers.asyncio import AsyncIOScheduler
 from loguru import logger
 
 from .answerer import QuestionAnswerer
@@ -73,60 +71,61 @@ async def run_cleanup(settings: Settings, bundle: SiteBundle, dry_run: bool = Fa
             store.close()
 
 
+# Пауза между проходами откликов внутри окна (чтобы не долбить выдачу подряд).
+_LISTINGS_GAP_S = 60
+
+
 async def run_forever(settings: Settings, bundle: SiteBundle) -> None:
-    """Периодические проходы по расписанию из конфига."""
+    """Цикл фазами: чат (обработать всё) → отклики в течение окна → снова чат …
+
+    Последовательно, без параллельности: сначала полностью отрабатываем чат, потом
+    ~30 мин занимаемся откликами, затем возвращаемся в чат. Стартовая очистка чата —
+    один раз до цикла.
+    """
     async with BrowserSession(
         settings.browser_profile_dir, settings.headless, settings.browser_slow_mo_ms
     ) as session:
         chat, listings, store = await _build(session, settings, bundle)
-        # Стартовая очистка списка: выйти из отказов и диалогов старше 2 недель.
         if bundle.site.chat_cleanup_on_start:
             await _safe(chat.cleanup_stale)()
-        # Общий замок браузера: чат и листинги НЕ работают одновременно (один
-        # браузер/окна). Сначала всегда отрабатывает чат, затем — отклики на вакансии.
-        browser_lock = asyncio.Lock()
-        scheduler = AsyncIOScheduler()
-        # coalesce=True: если проход не успел — не копить очередь
-        scheduler.add_job(
-            _safe(_serial(chat.run_once, browser_lock)),
-            "interval",
-            seconds=bundle.site.chat_poll_seconds,
-            coalesce=True,
-            max_instances=1,
-            next_run_time=datetime.now(),
-        )
-        scheduler.add_job(
-            _safe(_serial(listings.run_once, browser_lock)),
-            "interval",
-            seconds=bundle.site.listings_poll_seconds,
-            coalesce=True,
-            max_instances=1,
-            # первый проход листингов — чуть позже чата, чтобы чат занял замок первым
-            # (порядок: сначала чаты, затем отклики на вакансии).
-            next_run_time=datetime.now() + timedelta(seconds=10),
-        )
-        scheduler.start()
+        window = bundle.site.listings_window_seconds
         logger.info(
-            "Автопилот запущен. Порядок: сначала чаты, затем отклики. "
-            "Листинги каждые {}с. dry_run={}",
-            bundle.site.listings_poll_seconds,
-            settings.dry_run,
+            "Автопилот запущен. Цикл: чат → отклики ~{}мин → чат … dry_run={}",
+            max(1, window // 60), settings.dry_run,
         )
         try:
-            await asyncio.Event().wait()  # держим loop живым
+            while True:
+                # 1) Чат: обработать всех, кто ждёт ответа (если пусто — быстро выходим).
+                await _safe(chat.run_once)()
+                # 2) Отклики в течение окна (~30 мин), потом снова в чат.
+                await _listings_window(listings, window)
         finally:
-            scheduler.shutdown(wait=False)
             store.close()
 
 
-def _serial(coro_fn, lock: asyncio.Lock):
-    """Обёртка: проход захватывает общий замок браузера (без конкуренции чат/листинги)."""
+async def _listings_window(listings, window_s: int) -> None:
+    """Крутить проходы откликов ~window_s секунд, затем вернуться (в чат).
 
-    async def wrapper():
-        async with lock:
-            await coro_fn()
-
-    return wrapper
+    Если два прохода подряд не дали новых откликов (лимит/пусто) — возвращаемся в чат
+    раньше, не выжидая всё окно вхолостую.
+    """
+    loop = asyncio.get_event_loop()
+    end = loop.time() + window_s
+    idle = 0
+    while loop.time() < end:
+        handled = 0
+        try:
+            handled = await listings.run_once() or 0
+        except Exception:  # noqa: BLE001 — проход откликов не должен ронять процесс
+            logger.exception("Ошибка в проходе откликов — продолжаю")
+        idle = idle + 1 if handled == 0 else 0
+        if idle >= 2:
+            logger.info("Отклики: новых нет — раньше возвращаюсь в чат")
+            return
+        remaining = end - loop.time()
+        if remaining <= 0:
+            break
+        await asyncio.sleep(min(remaining, _LISTINGS_GAP_S))
 
 
 def _safe(coro_fn):

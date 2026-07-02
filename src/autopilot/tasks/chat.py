@@ -7,7 +7,6 @@
 from __future__ import annotations
 
 import asyncio
-import random
 
 from loguru import logger
 
@@ -17,19 +16,50 @@ from ..site.base import ChatMessage, SiteAdapter
 from ..store import Store
 from .guard import ActionGuard
 
-# Сколько последних диалогов проверять за проход (анти-нагрузка/анти-детект).
-# Список теперь прокручивается целиком (chat_ids), но обрабатываем верхние N —
-# свежие диалоги (в т.ч. сегодняшние отказы) всегда наверху списка.
-_MAX_CHATS_PER_RUN = 30
-# Ожидание подтверждения «ответы приняты» от бота работодателя перед след. диалогом.
-_CONFIRM_TIMEOUT_S = 45
-_CONFIRM_POLL_S = 3
+# Предохранитель на число открываемых диалогов за проход (свежих ≤2д обычно меньше).
+_MAX_RECENT_CHATS = 100
+
+
+def _within_2days(when_text: str) -> bool:
+    """Активность за последние 2 дня по времени ячейки списка: «HH:MM»=сегодня, «вчера».
+    Старее (день недели «вт»/«пн» или дата «24.06») — не берём."""
+    w = (when_text or "").strip().lower()
+    return ":" in w or w == "вчера"
+
+
+def _is_interview(status: str) -> bool:
+    """Статус ячейки = метка «Собеседование» (назначено собеседование → не отвечаем).
+
+    ТОЧНОЕ совпадение с меткой, а не «содержит»: иначе можно ошибочно пропустить
+    реальное сообщение работодателя, где просто упомянуто слово «собеседование»
+    (тогда человек остался бы без ответа)."""
+    return (status or "").strip().lower() == "собеседование"
+
+
+# Диалог-вопросник: отвечаем боту, пока он задаёт новые вопросы, и лишь потом идём
+# дальше. Ждём следующий ход бота до _WAIT_REPLY_TIMEOUT_S; максимум ходов за проход.
+_WAIT_REPLY_TIMEOUT_S = 45
+_WAIT_REPLY_POLL_S = 3
+_MAX_QA_TURNS = 8
+# Фразы бота-работодателя, означающие, что вопросы закончились (отвечать больше не надо).
+_FINAL_MARKERS = (
+    "ответы приняты", "ответ принят", "ваши ответы",
+    "передал работодателю", "передан работодателю", "переданы работодателю",
+    "спасибо за ответы", "спасибо за ваши ответы", "благодарим за ответы",
+    "ответы отправлены", "отправлены работодателю", "отправил работодателю",
+    "ожидайте ответа", "ожидайте решения", "рассмотрим", "с вами свяжутся",
+)
+
+
+def _looks_final(text: str) -> bool:
+    """Сообщение бота означает завершение опроса (вопросов больше нет)."""
+    low = (text or "").lower()
+    return any(mk in low for mk in _FINAL_MARKERS)
 
 # Очистка списка диалогов: выходим из чатов с отказом (любой давности) и из любых
 # чатов старше этого возраста (независимо от статуса). 30 дней = ~1 месяц.
+# Сам проход (скролл сверху вниз + выход на месте) — в адаптере leave_stale_chats.
 _CLEANUP_MAX_AGE_DAYS = 30
-# Задержка между выходами (по-человечески, чтобы не частить). Секунды.
-_CLEANUP_DELAY_S = (2.0, 5.0)
 
 # Маркеры отказа: НЕОБХОДИМОЕ условие (гейт перед LLM). Точность важнее полноты —
 # выход из чата необратим, поэтому лучше пропустить нестандартную формулировку,
@@ -67,56 +97,77 @@ class ChatResponder:
         self._prompts = prompts
 
     async def run_once(self) -> None:
-        await self._adapter.open_chat()
-        chat_ids = await self._adapter.chat_ids()
-        logger.info("Диалогов в чате: {}", len(chat_ids))
+        """Пройти по всем диалогам за последние 2 дня и ответить тем, кто ждёт ответа.
 
-        answered = 0
-        for chat_id in chat_ids[:_MAX_CHATS_PER_RUN]:
-            try:
-                if await self._handle_chat(chat_id):
-                    answered += 1
-            except Exception:  # noqa: BLE001 — один диалог не должен ронять проход
-                logger.exception("Ошибка в диалоге {}", chat_id)
-        logger.info("Чат: обработано диалогов, отвечено — {}", answered)
-
-    async def cleanup_stale(self, dry_run: bool = False) -> list:
-        """Выйти из диалогов с ОТКАЗОМ и из диалогов старше _CLEANUP_MAX_AGE_DAYS.
-
-        Правило берётся прямо из списка (статус «Отказ» + дата ячейки) — без
-        открытия каждого чата. При dry_run только логируем план, не выходим.
-        Возвращает список ChatEntry-кандидатов на выход.
+        Свежие диалоги — вверху списка; берём только те, где активность за 2 дня
+        (по времени ячейки: «HH:MM»=сегодня, «вчера»). Пропускаем чаты со статусом
+        «Собеседование» — если назначено собеседование, в чат не отвечаем.
         """
         await self._adapter.open_chat()
         entries = await self._adapter.chat_list_entries()
-        targets = [
-            e for e in entries
-            if e.rejected or e.age_days > _CLEANUP_MAX_AGE_DAYS
-        ]
-        logger.info(
-            "Очистка чатов: всего {}, под выход {} (отказы + старше {}д){}",
-            len(entries), len(targets), _CLEANUP_MAX_AGE_DAYS,
-            " [DRY-RUN]" if dry_run else "",
-        )
-        for e in targets:
-            reason = "отказ" if e.rejected else f"старше {_CLEANUP_MAX_AGE_DAYS}д"
-            logger.info(
-                "  → [{}] {} | {} | {} ({})",
-                reason, e.employer or "?", (e.title or "?")[:45], e.when_text, e.id,
-            )
-        if dry_run:
-            return targets
-        left = 0
-        for e in targets:
+        recent = [e for e in entries if _within_2days(e.when_text)]
+        logger.info("Диалогов всего {}, свежих (≤2д) {}", len(entries), len(recent))
+
+        answered = skipped_iv = 0
+        for e in recent[:_MAX_RECENT_CHATS]:
+            if _is_interview(e.status):
+                skipped_iv += 1
+                logger.info("Чат {}: назначено собеседование — не отвечаю", e.employer or e.id)
+                continue
             try:
-                await self._adapter.leave_chat_by_id(e.id)
-                left += 1
-                logger.info("🚪 вышел ({}/{}): {}", left, len(targets), e.employer or e.id)
-            except Exception:  # noqa: BLE001 — один диалог не должен ронять очистку
-                logger.exception("Не удалось выйти из чата {}", e.id)
-            await asyncio.sleep(random.uniform(*_CLEANUP_DELAY_S))
-        logger.info("Очистка чатов завершена: вышел из {}/{}", left, len(targets))
-        return targets
+                if await self._handle_chat(e.id):
+                    answered += 1
+            except Exception:  # noqa: BLE001 — один диалог не должен ронять проход
+                logger.exception("Ошибка в диалоге {}", e.id)
+        logger.info(
+            "Чат: свежих {}, отвечено {}, пропущено собеседований {}",
+            len(recent), answered, skipped_iv,
+        )
+
+    def _cleanup_targets(self, entries: list, skip: set) -> list:
+        """Кандидаты на выход: отказ (любой давности) ИЛИ старше порога. Кроме skip."""
+        return [
+            e for e in entries
+            if (e.rejected or e.age_days > _CLEANUP_MAX_AGE_DAYS) and e.id not in skip
+        ]
+
+    async def cleanup_stale(self, dry_run: bool = False) -> list:
+        """Вычистить историю: выйти из ВСЕХ чатов с отказом (любой давности) и старше
+        _CLEANUP_MAX_AGE_DAYS — остаются только переписки за последний месяц.
+
+        Повторяет раунды, пока не останется целей: за один проход список мог
+        собраться не полностью (ленивая подгрузка) или часть выходов не удалась —
+        следующий раунд их добирает. Чаты, из которых выйти не получилось,
+        запоминаются и больше не пробуются (иначе цикл никогда не сойдётся).
+        Статус/дата берутся прямо из списка, без открытия каждого чата.
+        При dry_run — один проход, только лог плана.
+        """
+        await self._adapter.open_chat()
+
+        if dry_run:
+            entries = await self._adapter.chat_list_entries()
+            targets = self._cleanup_targets(entries, set())
+            logger.info(
+                "Очистка чатов [DRY-RUN]: всего {}, под выход {} (отказы + старше {}д)",
+                len(entries), len(targets), _CLEANUP_MAX_AGE_DAYS,
+            )
+            for e in targets:
+                reason = "отказ" if e.rejected else f"старше {_CLEANUP_MAX_AGE_DAYS}д"
+                logger.info(
+                    "  → [{}] {} | {} | {} ({})",
+                    reason, e.employer or "?", (e.title or "?")[:45], e.when_text, e.id,
+                )
+            return targets
+
+        # Проход сверху вниз с выходом на месте (без прыжков наверх и повторного поиска
+        # каждой ячейки — иначе на списке в сотни диалогов это O(n²) и «зацикливание»).
+        logger.info("Очистка чатов: выхожу из отказов и старше {}д...", _CLEANUP_MAX_AGE_DAYS)
+        res = await self._adapter.leave_stale_chats(_CLEANUP_MAX_AGE_DAYS)
+        logger.info(
+            "Очистка чатов завершена: вышел из {}, не удалось {}",
+            res.get("left", 0), res.get("failed", 0),
+        )
+        return []
 
     async def _handle_chat(self, chat_id: str) -> bool:
         messages = await self._adapter.read_chat(chat_id)
@@ -139,29 +190,62 @@ class ChatResponder:
             except Exception:  # noqa: BLE001
                 logger.exception("Не удалось выйти из чата после отказа {}", chat_id)
                 return False
+        # Бот уже завершил опрос («ответы приняты» и т.п.) — отвечать не на что.
+        if _looks_final(last.text):
+            self._store.mark_message(last.id)
+            return False
         if self._store.message_seen(last.id):
             return False  # это сообщение уже обработано
-        # Отвечаем только на сообщения, полученные СЕГОДНЯ.
-        if not last.today:
+        # Отвечаем на сообщения за последние 2 дня (сегодня/вчера).
+        if not last.recent:
             return False
 
-        before_ids = {m.id for m in messages}
+        # Диалог-вопросник: бот задаёт вопросы по очереди. Отвечаем, ждём следующий
+        # вопрос, снова отвечаем — ПОКА вопросы не закончатся, и лишь потом идём дальше.
+        answered_any = False
+        seen_ids = {m.id for m in messages}
+        for _ in range(_MAX_QA_TURNS):
+            if not await self._answer_once(chat_id, messages, last):
+                break
+            answered_any = True
+            self._store.mark_message(last.id)
+            # Ждём следующий ход бота. Нет нового сообщения → вопросы кончились.
+            new_msgs = await self._wait_employer_message(chat_id, seen_ids)
+            if not new_msgs:
+                break
+            messages = new_msgs
+            last = messages[-1]
+            seen_ids = {m.id for m in messages}
+            if self._is_rejection(last.text):
+                try:
+                    await self._adapter.leave_chat()
+                    logger.info("🚪 Отказ по ходу опроса — вышел: {}", last.text[:60])
+                except Exception:  # noqa: BLE001
+                    logger.exception("Не удалось выйти из чата {}", chat_id)
+                break
+            if _looks_final(last.text):
+                self._store.mark_message(last.id)
+                logger.info("Бот завершил опрос: {}", last.text[:60])
+                break
+        return answered_any
 
-        # 1) Кнопки быстрого ответа (Да/Нет/…) — приоритетнее свободного текста:
-        #    работодатель-бот ждёт именно нажатия, а textarea при этом часто нет.
+    async def _answer_once(
+        self, chat_id: str, messages: list[ChatMessage], last: ChatMessage
+    ) -> bool:
+        """Ответить на ТЕКУЩЕЕ последнее сообщение бота: кнопкой (если есть) или текстом.
+
+        True — если реально ответили (нажали/отправили). Сообщение НЕ помечает —
+        это делает вызывающий цикл при успехе.
+        """
+        # Кнопки быстрого ответа приоритетнее: бот часто ждёт именно нажатия.
         quick = await self._adapter.chat_quick_replies()
         if quick:
-            return await self._reply_with_button(chat_id, messages, last, quick, before_ids)
+            return await self._reply_with_button(chat_id, messages, last, quick)
 
-        # 2) Свободный текст — только если поле ввода реально доступно. На закрытых
-        #    диалогах (не пойманных как отказ) поле бывает задизейблено: отвечать
-        #    нечем — помечаем сообщение обработанным, чтобы не ретраить каждый проход
-        #    (иначе send_chat_reply молотит таймаут 5с и сыплет ошибки).
+        # Свободный текст — только если поле ввода доступно (иначе диалог закрыт).
         if not await self._adapter.can_send_text():
-            logger.info(
-                "Чат {}: поле ввода недоступно (диалог закрыт) — пропускаю", chat_id
-            )
-            self._store.mark_message(last.id)
+            logger.info("Чат {}: поле ввода недоступно — пропускаю", chat_id)
+            self._store.mark_message(last.id)  # не ретраить каждый проход
             return False
 
         reply = self._brain.complete(
@@ -177,17 +261,13 @@ class ChatResponder:
         )
         if not approved:
             return False
-
         await self._adapter.send_chat_reply(reply)
-        self._store.mark_message(last.id)
         logger.info("✅ Ответил в чате на: {}", last.text[:60])
-        # Ждём, пока бот работодателя подтвердит приём, и только потом идём дальше.
-        await self._await_confirmation(chat_id, before_ids)
         return True
 
     async def _reply_with_button(
         self, chat_id: str, messages: list[ChatMessage], last: ChatMessage,
-        quick: list[str], before_ids: set[str],
+        quick: list[str],
     ) -> bool:
         """Выбрать один из вариантов-кнопок через LLM и нажать его."""
         choice = self._brain.complete(
@@ -213,27 +293,29 @@ class ChatResponder:
             )
             self._store.mark_message(last.id)
             return False
-        self._store.mark_message(last.id)
         logger.info("✅ Ответил кнопкой в чате: {}", choice)
-        await self._await_confirmation(chat_id, before_ids)
         return True
 
-    async def _await_confirmation(self, chat_id: str, before_ids: set[str]) -> bool:
-        """Ждём новое сообщение работодателя со словом «принят…» (ответы приняты)."""
+    async def _wait_employer_message(
+        self, chat_id: str, seen_ids: set[str]
+    ) -> list[ChatMessage] | None:
+        """Ждём следующий ход работодателя (сообщение с id не из seen_ids).
+
+        Возвращает свежий список сообщений, если бот прислал новое; None — если за
+        таймаут ничего не пришло (вопросы кончились, можно идти дальше).
+        """
         waited = 0
-        while waited < _CONFIRM_TIMEOUT_S:
-            await asyncio.sleep(_CONFIRM_POLL_S)
-            waited += _CONFIRM_POLL_S
+        while waited < _WAIT_REPLY_TIMEOUT_S:
+            await asyncio.sleep(_WAIT_REPLY_POLL_S)
+            waited += _WAIT_REPLY_POLL_S
             try:
                 msgs = await self._adapter.read_chat(chat_id)
             except Exception:  # noqa: BLE001
                 continue
-            for m in msgs:
-                if m.author != "me" and m.id not in before_ids and "принят" in m.text.lower():
-                    logger.info("Работодатель подтвердил приём: {}", m.text[:60])
-                    return True
-        logger.info("Подтверждение «приняты» не пришло за {}с — иду дальше", _CONFIRM_TIMEOUT_S)
-        return False
+            if any(m.author != "me" and m.id not in seen_ids for m in msgs):
+                logger.info("Бот прислал следующий вопрос — отвечаю дальше")
+                return msgs
+        return None
 
     def _is_rejection(self, text: str) -> bool:
         """Отказ ли последнее сообщение работодателя.

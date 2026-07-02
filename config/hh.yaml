@@ -7,7 +7,7 @@
 site:
   name: hh          # ВАЖНО: включает HhAdapter (см. site/__init__.py ADAPTERS)
   # Чат работодателей в этой версии не автоматизируется, поле не используется.
-  chat_poll_seconds: 3600
+  chat_poll_seconds: 1800
   # Как часто проверять новые вакансии (сек). Не ставьте слишком часто — анти-бот.
   listings_poll_seconds: 900
 

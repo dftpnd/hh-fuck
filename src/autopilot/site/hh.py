@@ -208,13 +208,16 @@ class HhAdapter:
                 seen.set(id,{id,title:title.trim(),employer:employer.trim(),status:status.trim(),when,rejected});
               });
               collect();
-              let last=-1, stable=0;
-              for(let i=0;i<60;i++){
+              // Стоп по числу собранных карточек: ленивая подгрузка тормозит, и
+              // scrollTop «замирает» раньше, чем реально дошли до низа. Крутим, пока
+              // за 4 итерации подряд не перестало прибавляться новых диалогов.
+              let prevSize=-1, stable=0;
+              for(let i=0;i<150;i++){
                 sc.scrollTop=sc.scrollHeight;
-                await sleep(450);
+                await sleep(500);
                 collect();
-                if(sc.scrollTop<=last){ if(++stable>=2) break; } else { stable=0; }
-                last=sc.scrollTop;
+                if(seen.size<=prevSize){ if(++stable>=4) break; } else { stable=0; }
+                prevSize=seen.size;
               }
               return [...seen.values()];
             }"""
@@ -256,8 +259,10 @@ class HhAdapter:
                 const m=(c.getAttribute('data-qa')||'').match(/chatik-chat-message-(\d+)/);
                 const t=c.querySelector("[data-qa='chat-bubble-text']")||c.querySelector("[data-qa$='-text']");
                 const mine=!!c.closest("[class*='message_my']")||!!c.querySelector("[data-qa^='chat-bubble-icon']");
+                const cd=curDate.toLowerCase();
                 out.push({id:m?m[1]:'', text:(t&&t.innerText||'').trim(), mine,
-                          today: curDate.toLowerCase()==='сегодня'});
+                          today: cd==='сегодня',
+                          recent: cd==='сегодня'||cd==='вчера'});
               });
               return out.filter(x=>x.id && x.text);
             }"""
@@ -268,6 +273,7 @@ class HhAdapter:
                 author="me" if x["mine"] else "employer",
                 text=x["text"],
                 today=x["today"],
+                recent=x["recent"],
             )
             for x in raw
         ]
@@ -346,6 +352,101 @@ class HhAdapter:
         await page.wait_for_timeout(1500)
         await self._leave_open_dialog()
 
+    async def leave_stale_chats(self, max_age_days: int) -> dict:
+        """Пройти список СВЕРХУ ВНИЗ и выйти из всех отказов + чатов старше max_age_days.
+
+        Кликаем ТОЛЬКО по ячейкам, которые сейчас отрисованы (видны): находим первую
+        подходящую в текущем окне списка → открываем → выходим (она исчезает) → снова
+        ищем в текущем окне; если целей в окне нет — прокручиваем на экран вниз. Так нет
+        прыжков наверх и повторного поиска каждой ячейки с нуля (виртуализация не мешает).
+        Возвращает {'left': n, 'failed': m}.
+        """
+        page = await self._chat()
+        await page.bring_to_front()
+        today = datetime.now().date()
+        base = {"maxAge": max_age_days, "ty": today.year, "tm": today.month, "td": today.day}
+
+        # первый JS: первая видимая целевая ячейка (кроме skip) — {id,title,employer,reason} | null
+        find_js = r"""(a)=>{
+          const skip=new Set(a.skip);
+          const today=new Date(a.ty, a.tm-1, a.td);
+          const age=(w)=>{ w=(w||'').trim(); if(!w||w.includes(':'))return 0;
+            const p=w.split('.'); let d=+p[0],m=+p[1],
+              y=p.length>=3?(+p[2]<100?2000+ +p[2]:+p[2]):a.ty;
+            let dt=new Date(y,m-1,d); if(dt>today)dt=new Date(y-1,m-1,d);
+            return Math.round((today-dt)/86400000); };
+          for(const c of document.querySelectorAll("[data-qa^='chatik-open-chat-']")){
+            const mm=(c.getAttribute('data-qa')||'').match(/chatik-open-chat-(\d+)/); if(!mm)continue;
+            const id=mm[1]; if(skip.has(id))continue;
+            const le=c.querySelector("[class*='last-message--'][class*='last-message-color']")||c.querySelector("[class*='last-message--']");
+            const status=(le?le.innerText:'')||'';
+            const rejected=(le?/color_red/.test(le.className):false)||/отказ/i.test(status);
+            const w=((c.querySelector("[data-qa='chat-cell-creation-time']")||c.querySelector("[class*='time--']")||{}).innerText||'').trim();
+            if(rejected || age(w)>a.maxAge){
+              return {id, title:((c.querySelector("[class*='title--']")||{}).innerText||'').trim(),
+                      employer:((c.querySelector("[class*='subtitle--']")||{}).innerText||'').trim(),
+                      reason: rejected?'отказ':('старше '+a.maxAge+'д')};
+            }
+          }
+          return null;
+        }"""
+        # второй JS: шаг прокрутки вниз, вернуть {before,after,count}
+        step_js = r"""()=>{
+          const any=document.querySelector("[data-qa^='chatik-open-chat-']"); if(!any)return null;
+          let sc=any.parentElement;
+          while(sc&&sc!==document.body){const s=getComputedStyle(sc);
+            if(/(auto|scroll)/.test(s.overflowY)&&sc.scrollHeight>sc.clientHeight+5)break; sc=sc.parentElement;}
+          if(!sc||sc===document.body) sc=document.scrollingElement||document.documentElement;
+          const before=sc.scrollTop;
+          sc.scrollTop=Math.min(before+sc.clientHeight*0.85, sc.scrollHeight);
+          return {before, after:sc.scrollTop, count:document.querySelectorAll("[data-qa^='chatik-open-chat-']").length};
+        }"""
+
+        # старт — в самый верх
+        await page.evaluate(step_js.replace("before+sc.clientHeight*0.85", "0"))
+        await page.wait_for_timeout(400)
+
+        attempted: set[str] = set()
+        left = failed = 0
+        prev_count = -1
+        no_progress = 0
+        for _ in range(3000):  # жёсткий предохранитель
+            target = await page.evaluate(find_js, {**base, "skip": list(attempted)})
+            if target:
+                cid = target["id"]
+                attempted.add(cid)  # больше не пробуем этот id (успех/провал) — против зацикливания
+                try:
+                    cell = page.locator(f"[data-qa='chatik-open-chat-{cid}']").first
+                    await cell.scroll_into_view_if_needed()
+                    await cell.click()
+                    await page.wait_for_timeout(1200)
+                    await self._leave_open_dialog()
+                    left += 1
+                    logger.info(
+                        "🚪 вышел [{}] {}: {}", target["reason"],
+                        target["employer"] or cid, (target["title"] or "")[:40],
+                    )
+                except Exception:  # noqa: BLE001 — не смогли выйти: пропускаем
+                    failed += 1
+                    logger.warning("hh: не смог выйти из чата {} — пропуск", cid)
+                await page.wait_for_timeout(random.randint(1500, 3500))
+                no_progress = 0
+                continue
+            # целей в текущем окне нет — прокрутить вниз
+            step = await page.evaluate(step_js)
+            await page.wait_for_timeout(500)
+            if step is None:
+                break
+            progressed = step["after"] > step["before"] or step["count"] != prev_count
+            prev_count = step["count"]
+            if not progressed:
+                if (no_progress := no_progress + 1) >= 3:
+                    break  # низ списка и целей больше нет
+            else:
+                no_progress = 0
+        logger.info("hh: очистка списка — вышел из {}, не удалось {}", left, failed)
+        return {"left": left, "failed": failed}
+
     @staticmethod
     async def _scroll_cell_into_view(page: Page, chat_id: str) -> bool:
         """Прокрутить список диалогов сверху вниз, пока ячейка chat_id не окажется в DOM."""
@@ -365,13 +466,16 @@ class HhAdapter:
               if(!sc||sc===document.body) sc=document.scrollingElement||document.documentElement;
               sc.scrollTop=0; await sleep(300);
               if(target()) return true;
-              let last=-1, stable=0;
-              for(let i=0;i<60;i++){
-                sc.scrollTop=Math.min(sc.scrollTop+sc.clientHeight*0.8, sc.scrollHeight);
-                await sleep(350);
+              // Стоп по «диалогов перестало прибавляться» (лаг ленивой подгрузки),
+              // а не по scrollTop — иначе бросаем скролл, не докрутив до ячейки.
+              let prevCount=-1, stable=0;
+              for(let i=0;i<150;i++){
+                sc.scrollTop=Math.min(sc.scrollTop+sc.clientHeight*0.85, sc.scrollHeight);
+                await sleep(400);
                 if(target()) return true;
-                if(sc.scrollTop<=last){ if(++stable>=2) break; } else { stable=0; }
-                last=sc.scrollTop;
+                const cnt=document.querySelectorAll("[data-qa^='chatik-open-chat-']").length;
+                if(cnt<=prevCount){ if(++stable>=4) break; } else { stable=0; }
+                prevCount=cnt;
               }
               return !!target();
             }""",
@@ -406,21 +510,27 @@ class HhAdapter:
             )
         if not opened:
             raise ResponseNeedsQuestions("hh: не нашёл меню «три точки» в диалоге")
-        await page.wait_for_timeout(600)
+        await page.wait_for_timeout(700)
 
-        # 2) Пункт «Выйти из чата» (по data-qa-кандидатам, иначе по тексту).
-        left = await self._click_first_visible(page, _Sel.chat_leave_item, timeout=1500)
+        # 2) Пункт «Покинуть чат» (по data-qa-кандидатам, иначе по тексту). Меню
+        #    иногда дорисовывается не сразу — пробуем несколько раз с паузой.
+        left = False
+        for _ in range(4):
+            left = await self._click_first_visible(page, _Sel.chat_leave_item, timeout=800)
+            if not left:
+                left = await page.evaluate(
+                    r"""()=>{
+                      const items=[...document.querySelectorAll('button,a,[role=menuitem],[class*=menu] *')];
+                      const it=items.find(e=>/выйти из чата|покинуть чат|выйти из диалога/i.test((e.innerText||'').trim()));
+                      if(it){it.click();return true;}
+                      return false;
+                    }"""
+                )
+            if left:
+                break
+            await page.wait_for_timeout(500)
         if not left:
-            left = await page.evaluate(
-                r"""()=>{
-                  const items=[...document.querySelectorAll('button,a,[role=menuitem],[class*=menu] *')];
-                  const it=items.find(e=>/выйти из чата|покинуть чат|выйти из диалога/i.test((e.innerText||'').trim()));
-                  if(it){it.click();return true;}
-                  return false;
-                }"""
-            )
-        if not left:
-            raise ResponseNeedsQuestions("hh: не нашёл пункт «Выйти из чата»")
+            raise ResponseNeedsQuestions("hh: не нашёл пункт «Покинуть чат»")
         await page.wait_for_timeout(600)
 
         # 3) Подтверждение выхода, если появилось модальное окно.
