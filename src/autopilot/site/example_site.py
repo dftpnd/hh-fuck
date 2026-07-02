@@ -53,7 +53,7 @@ class ExampleSiteAdapter:
     async def leave_chat(self) -> None:  # noqa: D401 — generic-адаптер не умеет выходить
         logger.info("example: leave_chat не поддержан — пропуск")
 
-    async def chat_list_entries(self) -> list[ChatEntry]:  # noqa: D401 — не поддержано
+    async def chat_list_entries(self, recent_only: bool = False) -> list[ChatEntry]:  # noqa: D401
         return []
 
     async def leave_chat_by_id(self, chat_id: str) -> None:  # noqa: D401 — не поддержано

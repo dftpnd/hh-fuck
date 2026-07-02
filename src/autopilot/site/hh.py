@@ -176,17 +176,20 @@ class HhAdapter:
     async def chat_ids(self) -> list[str]:
         return [e.id for e in await self.chat_list_entries()]
 
-    async def chat_list_entries(self) -> list[ChatEntry]:
+    async def chat_list_entries(self, recent_only: bool = False) -> list[ChatEntry]:
         page = await self._chat()
         # Список диалогов виртуализирован: без прокрутки в DOM только верхняя пачка
-        # (~11 строк), нижние диалоги — в т.ч. сегодняшние отказы — не подгружены.
-        # Скроллим контейнер списка до конца, накапливая карточки в Map по id
-        # (верхние строки при этом ВЫГРУЖАЮТСЯ из DOM). Порядок — свежие первее.
+        # (~11 строк), нижние — не подгружены. Скроллим, накапливая карточки в Map по id.
+        # recent_only=True — стоп, как только дошли до чата старше 2 дней (список
+        # отсортирован свежими вверху, значит ниже все старее — незачем крутить весь
+        # список из сотен диалогов). recent_only=False — до самого конца (для очистки).
         raw = await page.evaluate(
-            r"""async ()=>{
+            r"""async (recentOnly)=>{
               const sleep=ms=>new Promise(r=>setTimeout(r,ms));
               const sel="[data-qa^='chatik-open-chat-']";
               const idOf=el=>{const m=(el.getAttribute('data-qa')||'').match(/chatik-open-chat-(\d+)/);return m?m[1]:null;};
+              const whenOf=el=>((el.querySelector("[data-qa='chat-cell-creation-time']")||el.querySelector("[class*='time--']")||{}).innerText||'').trim();
+              const isRecent=w=>{w=(w||'').toLowerCase();return w.includes(':')||w==='вчера';};
               const first=document.querySelector(sel);
               if(!first) return [];
               let sc=first.parentElement;
@@ -205,23 +208,31 @@ class HhAdapter:
                 const lastEl=q("[class*='last-message--'][class*='last-message-color']")||q("[class*='last-message--']");
                 const status=(lastEl?lastEl.innerText:'')||'';
                 const rejected=(lastEl?/color_red/.test(lastEl.className):false)||/отказ/i.test(status);
-                const when=((q("[data-qa='chat-cell-creation-time']")||q("[class*='time--']")||{}).innerText||'').trim();
-                seen.set(id,{id,title:title.trim(),employer:employer.trim(),status:status.trim(),when,rejected});
+                seen.set(id,{id,title:title.trim(),employer:employer.trim(),status:status.trim(),when:whenOf(c),rejected});
               });
+              // Дошли ли до несвежих (последняя отрисованная ячейка старше 2 дней)?
+              const pastRecent=()=>{
+                if(!recentOnly) return false;
+                const cells=document.querySelectorAll(sel);
+                const last=cells[cells.length-1];
+                return last && !isRecent(whenOf(last));
+              };
               collect();
+              if(pastRecent()) return [...seen.values()];
               // Стоп по числу собранных карточек: ленивая подгрузка тормозит, и
-              // scrollTop «замирает» раньше, чем реально дошли до низа. Крутим, пока
-              // за 4 итерации подряд не перестало прибавляться новых диалогов.
+              // scrollTop «замирает» раньше, чем реально дошли до низа.
               let prevSize=-1, stable=0;
               for(let i=0;i<150;i++){
                 sc.scrollTop=sc.scrollHeight;
                 await sleep(500);
                 collect();
+                if(pastRecent()) break;  // дошли до старше 2 дней — ниже всё старее
                 if(seen.size<=prevSize){ if(++stable>=4) break; } else { stable=0; }
                 prevSize=seen.size;
               }
               return [...seen.values()];
-            }"""
+            }""",
+            recent_only,
         )
         today = datetime.now().date()
         entries = [

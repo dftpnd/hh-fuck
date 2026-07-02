@@ -161,9 +161,11 @@ class ChatResponder:
         в чате ссылки на форму для заполнения (её надо заполнить даже при собеседовании).
         """
         await self._adapter.open_chat()
-        entries = await self._adapter.chat_list_entries()
+        # recent_only: скролл списка останавливается на чатах старше 2 дней — не крутим
+        # весь список из сотен диалогов, берём только свежие (они вверху).
+        entries = await self._adapter.chat_list_entries(recent_only=True)
         recent = [e for e in entries if _within_2days(e.when_text)]
-        logger.info("Диалогов всего {}, свежих (≤2д) {}", len(entries), len(recent))
+        logger.info("Собрано свежих карточек {}, из них ≤2д {}", len(entries), len(recent))
 
         acted = skipped = 0
         for e in recent[:_MAX_RECENT_CHATS]:
