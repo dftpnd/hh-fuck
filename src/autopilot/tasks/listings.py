@@ -10,7 +10,7 @@ from ..answerer import QuestionAnswerer
 from ..config import ListingsFilter, Prompts
 from ..llm import QwenBrain
 from ..reviewer import LetterReviewer
-from ..site.base import Listing, ResponseNeedsQuestions, SiteAdapter
+from ..site.base import AlreadyApplied, Listing, ResponseNeedsQuestions, SiteAdapter
 from ..store import Store
 from .guard import ActionGuard
 
@@ -72,6 +72,13 @@ class ListingHunter:
             handled += 1
             try:
                 await self._handle_one(listing)
+            except AlreadyApplied:
+                # уже откликались (раньше/вручную) — фиксируем 'already' (дедупится
+                # has_application, но НЕ в счётчик applied-today) и не открываем больше.
+                logger.info("↩️ Уже откликались ранее: {}", listing.title)
+                self._store.record_application(
+                    listing.id, listing.title, listing.url, "already", None
+                )
             except ResponseNeedsQuestions:
                 logger.warning(
                     "❓ ВАКАНСИЯ С ВОПРОСАМИ (пока пропускаю): {}\n   {}",

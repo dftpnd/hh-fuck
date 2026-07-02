@@ -24,7 +24,7 @@ from loguru import logger
 from playwright.async_api import Page, TimeoutError as PWTimeout
 
 from ..config import SiteConfig
-from .base import ChatEntry, ChatMessage, Listing, ResponseNeedsQuestions
+from .base import AlreadyApplied, ChatEntry, ChatMessage, Listing, ResponseNeedsQuestions
 from .gform import fill_google_form
 
 
@@ -694,6 +694,13 @@ class HhAdapter:
         await self._page.goto(
             _Sel.response_url.format(vid=vid), wait_until="domcontentloaded"
         )
+        await self._page.wait_for_timeout(600)
+
+        # Уже откликались на эту вакансию — hh не покажет форму (иначе ждали бы submit
+        # 5с и падали в failed). Мягко пропускаем и фиксируем applied в БД.
+        if await self._already_responded():
+            logger.info("hh: на '{}' уже был отклик — пропускаю", listing.title)
+            raise AlreadyApplied(listing.title)
 
         # Возможная модалка «другой регион/резюме» — подтверждаем, если появилась.
         await self._click_if_present(_Sel.relocation_confirm, timeout=2000)
@@ -728,6 +735,16 @@ class HhAdapter:
 
         await submit.click()
         logger.info("hh: отправлен отклик на '{}'", listing.title)
+
+    async def _already_responded(self) -> bool:
+        """На странице отклика видно, что мы уже откликались на эту вакансию."""
+        try:
+            return await self._page.evaluate(
+                r"()=>/вы откликнулись|уже отклик|отклик отправлен|отклик уже отправлен/i"
+                r".test(document.body.innerText||'')"
+            )
+        except Exception:  # noqa: BLE001
+            return False
 
     async def _fill_questions(
         self, listing: Listing, answer_question: Callable[[str, list[str]], str]

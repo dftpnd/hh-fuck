@@ -14,6 +14,10 @@ class ResponseNeedsQuestions(Exception):
     """Отклик требует ответов на вопросы работодателя — авто-отправка невозможна."""
 
 
+class AlreadyApplied(Exception):
+    """На вакансию уже откликались (hh не показывает форму) — записать applied, пропустить."""
+
+
 @dataclass(slots=True)
 class ChatMessage:
     id: str
