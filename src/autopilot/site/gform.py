@@ -54,6 +54,7 @@ async def fill_google_form(
 
         items = await page.query_selector_all("[role=listitem]")
         filled = 0
+        file_uploads = 0
         for it in items:
             head = await it.query_selector("[role=heading]")
             if not head:
@@ -68,6 +69,15 @@ async def fill_google_form(
             text_input = await it.query_selector(
                 "input[type=text], input[type=email], input[type=tel], textarea"
             )
+            # Загрузка файла: нет обычных полей, но есть кнопка «Добавить файл»/«Add file».
+            # Автоматически залить файл не можем (нужен Drive-пикер + сам файл) — помечаем.
+            is_file = not (text_input or radios or checks or listbox) and bool(
+                await it.query_selector("[role=button]")
+            )
+            if is_file:
+                file_uploads += 1
+                logger.info("gform: поле загрузки файла — пропускаю: {}", q[:50])
+                continue
 
             try:
                 if radios:
@@ -105,8 +115,16 @@ async def fill_google_form(
                 logger.exception("gform: не смог заполнить вопрос: {}", q[:60])
 
         logger.info("gform: заполнено полей {} из {}", filled, len(items))
-        if filled == 0:
+        if filled == 0 and not file_uploads:
             return {"status": "no_fields", "filled": 0}
+        # Есть загрузка файла (обычно CV, обязательное) — авто-отправить нельзя:
+        # заполнили текст, файл и отправку оставляем человеку.
+        if file_uploads:
+            logger.warning(
+                "gform: в форме {} поле(й) загрузки файла — НЕ отправляю, заполни файл и "
+                "отправь сам: {}", file_uploads, url,
+            )
+            return {"status": "needs_file", "filled": filled, "url": url}
         if not submit:
             logger.info("gform: отправка ОТКЛЮЧЕНА — форма заполнена, submit не нажат")
             return {"status": "filled", "filled": filled}

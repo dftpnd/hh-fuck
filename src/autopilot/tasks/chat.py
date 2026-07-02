@@ -64,6 +64,8 @@ _NO_REPLY = "НЕ_ОТВЕЧАТЬ"
 
 # Ссылка на Google-форму в сообщении работодателя (иногда просят заполнить анкету).
 _FORM_URL_RE = re.compile(r"https?://(?:forms\.gle/\S+|docs\.google\.com/forms/\S+)")
+# Токен LLM «нет данных для поля» → оставить поле пустым, ничего не выдумывать.
+_FORM_SKIP = "ПРОПУСТИТЬ"
 
 
 def _find_form_url(messages: list[ChatMessage]) -> str | None:
@@ -305,6 +307,14 @@ class ChatResponder:
                 "📝 Форма в чате {}: {} (полей {})", chat_id, status, (res or {}).get("filled", 0)
             )
             return True
+        if status == "needs_file":
+            # текст заполнили, но есть загрузка файла (CV) — доделать вручную.
+            self._store.mark_message(key)  # не перезаполнять каждый проход
+            logger.warning(
+                "⚠️ Форма в чате {}: заполнил текст, но нужна загрузка файла (CV) — "
+                "загрузи и отправь сам: {}", chat_id, form_url,
+            )
+            return True
         if status == "login_required":
             logger.warning(
                 "⚠️ Форма требует входа в Google — залогиньтесь: `autopilot login-google`. {}",
@@ -314,26 +324,42 @@ class ChatResponder:
             logger.warning("Форма {} в чате {}: {}", form_url, chat_id, status)
         return False
 
+    # Факты Максима для анкет (одной строкой в промпт).
+    _FORM_FACTS = (
+        "имя — Максим Грязнов (англ. Maksim Gryaznov); телефон/WhatsApp — 89178992303; "
+        "почта — dev.maksim.gryaznov@gmail.com; Telegram — @dftpnd; направление — Full-stack; "
+        "стек — TypeScript, React, микрофронтенды, SSR, Node.js, Python; опыт — 15 лет; "
+        "локация — Иннополис; зарплата — от 200 000 ₽; готов к любым формам оформления."
+    )
+
     def _form_answer(self, question: str, options: list[str], kind: str) -> str:
-        """Ответ на вопрос анкеты от лица Максима (LLM+профиль). kind: 'text'|'choice'."""
+        """Значение ОДНОГО поля анкеты от лица Максима (LLM+факты). kind: 'text'|'choice'."""
         if kind == "choice" and options:
             return self._brain.complete(
                 system=self._prompts.chat_system,
                 user=(
-                    f"Вопрос анкеты работодателя: {question}\n"
+                    f"Поле-выбор в анкете: «{question}».\n"
                     f"Варианты: {' | '.join(options)}\n"
-                    "Выбери ОДИН подходящий вариант и ответь РОВНО его текстом, без пояснений."
+                    f"Данные Максима: {self._FORM_FACTS}\n"
+                    "Верни РОВНО текст одного подходящего варианта, без пояснений."
                 ),
             )
-        return self._brain.complete(
+        reply = self._brain.complete(
             system=self._prompts.chat_system,
             user=(
-                f"Вопрос анкеты работодателя: {question}\n"
-                "Ответь коротко и по делу от лица Максима, факты бери из профиля/условий. "
-                "Только ответ, без пояснений. Если это ФИО/контакты — используй: Максим "
-                "Грязнов, телефон 89178992303, почта lkdnvc@gmail.com, Telegram @dftpnd."
+                f"Заполни ОДНО поле анкеты работодателя. Название/вопрос поля: «{question}».\n"
+                f"Данные Максима: {self._FORM_FACTS}\n"
+                "Верни ТОЛЬКО значение этого поля — коротко, на языке вопроса, БЕЗ повтора "
+                "вопроса, без пояснений и без лишних данных. Если поле просит только имя — "
+                "верни только имя; только контакт — только нужный контакт. "
+                f"Если точного значения НЕТ в данных (например год выпуска, вуз) — ответь "
+                f"ОДНИМ словом: {_FORM_SKIP}. НИЧЕГО не выдумывай."
             ),
         )
+        # LLM сигналит «нет данных» — оставляем поле пустым (не выдумываем).
+        if _FORM_SKIP in reply.upper():
+            return ""
+        return reply
 
     async def _answer_once(
         self, chat_id: str, messages: list[ChatMessage], last: ChatMessage
