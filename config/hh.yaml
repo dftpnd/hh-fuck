@@ -14,6 +14,12 @@ site:
   # URL выдачи поиска. Проще всего: настройте поиск на hh.ru руками
   # (профессия, регион, фильтры), отсортируйте «по дате» и вставьте URL сюда.
   # order_by=publication_time — сначала свежие; так дедуп работает эффективнее.
+  # Несколько поисков (разные роли) — бот проходит по всем, дедуп по id вакансии.
+  listings_urls:
+    - "https://hh.ru/search/vacancy?text=Fullstack-разработчик&work_format=REMOTE&order_by=publication_time&search_period=30&ored_clusters=true"
+    - "https://hh.ru/search/vacancy?text=Rust+разработчик&work_format=REMOTE&order_by=publication_time&search_period=30&ored_clusters=true"
+    - "https://hh.ru/search/vacancy?text=LLM+инженер&work_format=REMOTE&order_by=publication_time&search_period=30&ored_clusters=true"
+  # fallback, если listings_urls пуст:
   listings_url: "https://hh.ru/search/vacancy?text=Fullstack+React+TypeScript&area=113&work_format=REMOTE&order_by=publication_time"
   # hh пагинирует выдачу по ~20 вакансий/стр. — сколько страниц собирать за проход
   max_pages: 3

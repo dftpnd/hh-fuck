@@ -25,11 +25,19 @@ class HhListingsOps:
         await self._page.goto(self._cfg.listings_url, wait_until="domcontentloaded")
 
     async def read_listings(self) -> list[Listing]:
-        """Собирает вакансии с нескольких страниц выдачи (hh пагинирует по ~20)."""
+        """Собирает вакансии по ВСЕМ настроенным поискам (разные роли), дедуп по id."""
+        urls = self._cfg.listings_urls or [self._cfg.listings_url]
         result: list[Listing] = []
         seen: set[str] = set()
+        for url in urls:
+            await self._read_search(url, result, seen)
+        logger.debug("hh: собрано вакансий: {} (поисков: {})", len(result), len(urls))
+        return result
+
+    async def _read_search(self, base_url: str, result: list[Listing], seen: set[str]) -> None:
+        """Пройти пагинацию одного поиска (hh отдаёт ~20/стр.), добавляя новые в result."""
         for p in range(max(1, self._cfg.max_pages)):
-            await self._page.goto(self._page_url(p), wait_until="domcontentloaded")
+            await self._page.goto(self._page_url(base_url, p), wait_until="domcontentloaded")
             # Ждём, пока SERP дорисует карточки (hh подгружает их JS после
             # domcontentloaded), иначе locator().all() вернёт пусто и проход оборвётся.
             try:
@@ -37,10 +45,10 @@ class HhListingsOps:
                     state="attached", timeout=15000
                 )
             except PWTimeout:
-                break  # карточек нет и через 15с — выдача закончилась
+                return  # карточек нет и через 15с — выдача закончилась
             cards = await self._page.locator(Sel.card).all()
             if not cards:
-                break
+                return
             new_on_page = 0
             for card in cards:
                 listing = await self._extract_card(card)
@@ -50,14 +58,12 @@ class HhListingsOps:
                 result.append(listing)
                 new_on_page += 1
             if new_on_page == 0:
-                break  # только дубли — дальше смысла нет
+                return  # только дубли — дальше смысла нет
             await self._page.wait_for_timeout(random.randint(800, 2200))  # пауза перелистывания
-        logger.debug("hh: собрано вакансий: {}", len(result))
-        return result
 
-    def _page_url(self, page_index: int) -> str:
-        sep = "&" if "?" in self._cfg.listings_url else "?"
-        return f"{self._cfg.listings_url}{sep}page={page_index}"
+    def _page_url(self, base_url: str, page_index: int) -> str:
+        sep = "&" if "?" in base_url else "?"
+        return f"{base_url}{sep}page={page_index}"
 
     async def _extract_card(self, card) -> Listing | None:
         title_link = card.locator(Sel.card_title).first
