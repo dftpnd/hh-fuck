@@ -198,15 +198,33 @@ async def fill_google_form(
             }""",
             list(_SUBMIT_TEXTS),
         )
-        await page.wait_for_timeout(2500)
-        done = await page.evaluate(
-            f"()=>new RegExp('{_DONE_RE}','i').test(document.body.innerText||'')"
-        )
+        if not clicked:
+            logger.warning("gform: не нашёл кнопку «Отправить»")
+            return {"status": "submit_unconfirmed", "filled": filled}
+        # Успешная отправка ВЫЗЫВАЕТ НАВИГАЦИЮ на страницу подтверждения (/formResponse
+        # «Ваш ответ записан»). Ждём её; переход = отправлено. Иначе — не отправилось.
+        try:
+            await page.wait_for_url("**/formResponse*", timeout=10000)
+            logger.info("gform: submitted (переход на formResponse)")
+            return {"status": "submitted", "filled": filled}
+        except Exception:  # noqa: BLE001 — навигации по URL не было, проверим текст
+            pass
+        await page.wait_for_timeout(1500)
+        try:
+            done = await page.evaluate(
+                f"()=>new RegExp('{_DONE_RE}','i').test(document.body.innerText||'')"
+            )
+        except Exception:  # noqa: BLE001 — контекст разрушен навигацией → отправилось
+            logger.info("gform: submitted (контекст сменился навигацией)")
+            return {"status": "submitted", "filled": filled}
         status = "submitted" if done else "submit_unconfirmed"
-        logger.info("gform: {} (кнопка нажата: {})", status, clicked)
+        logger.info("gform: {}", status)
         return {"status": status, "filled": filled}
     except Exception:  # noqa: BLE001
         logger.exception("gform: ошибка при заполнении формы {}", url)
         return {"status": "error", "filled": 0}
     finally:
-        await page.close()
+        try:
+            await page.close()
+        except Exception:  # noqa: BLE001
+            pass
