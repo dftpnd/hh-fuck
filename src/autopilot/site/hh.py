@@ -260,7 +260,10 @@ class HhAdapter:
                 const t=c.querySelector("[data-qa='chat-bubble-text']")||c.querySelector("[data-qa$='-text']");
                 const mine=!!c.closest("[class*='message_my']")||!!c.querySelector("[data-qa^='chat-bubble-icon']");
                 const cd=curDate.toLowerCase();
-                out.push({id:m?m[1]:'', text:(t&&t.innerText||'').trim(), mine,
+                // Имя автора: у сообщений человека-рекрутёра есть chat-bubble-author-name;
+                // у сообщений бота имени нет (либо это «ИИ-помощник»).
+                const nm=((c.querySelector("[class*='chat-bubble-author-name']")||{}).innerText||'').trim();
+                out.push({id:m?m[1]:'', text:(t&&t.innerText||'').trim(), mine, name:nm,
                           today: cd==='сегодня',
                           recent: cd==='сегодня'||cd==='вчера'});
               });
@@ -274,6 +277,7 @@ class HhAdapter:
                 text=x["text"],
                 today=x["today"],
                 recent=x["recent"],
+                author_name=x["name"],
             )
             for x in raw
         ]

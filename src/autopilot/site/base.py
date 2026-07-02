@@ -21,6 +21,7 @@ class ChatMessage:
     text: str
     today: bool = True  # получено сегодня (по разделителю дат в переписке)
     recent: bool = True  # получено за последние 2 дня (сегодня/вчера)
+    author_name: str = ""  # имя автора-рекрутёра (у сообщений бота пусто/«ИИ-помощник»)
 
 
 @dataclass(slots=True)
