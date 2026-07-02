@@ -67,6 +67,11 @@ _FORM_URL_RE = re.compile(r"https?://(?:forms\.gle/\S+|docs\.google\.com/forms/\
 # Токен LLM «нет данных для поля» → оставить поле пустым, ничего не выдумывать.
 _FORM_SKIP = "ПРОПУСТИТЬ"
 
+# Наши статусы чата (пишутся в БД). _RETRY — временный сбой: НЕ запоминаем отпечаток,
+# чтобы в следующий проход открыть чат заново. _ACTED — статусы «что-то сделали».
+_RETRY = "retry"
+_ACTED_STATES = frozenset({"answered", "left", "form_done", "form_manual"})
+
 
 def _find_form_url(messages: list[ChatMessage]) -> str | None:
     """Последняя ссылка на Google-форму в сообщениях работодателя (не наших)."""
@@ -160,14 +165,30 @@ class ChatResponder:
         recent = [e for e in entries if _within_2days(e.when_text)]
         logger.info("Диалогов всего {}, свежих (≤2д) {}", len(entries), len(recent))
 
-        answered = 0
+        acted = skipped = 0
         for e in recent[:_MAX_RECENT_CHATS]:
+            # Отпечаток состояния ячейки. Если он не менялся с прошлой обработки —
+            # ничего нового, пропускаем чат НЕ открывая (без read_chat и LLM).
+            fp = f"{e.when_text}|{e.status}"
+            if self._store.chat_fingerprint(e.id) == fp:
+                skipped += 1
+                continue
             try:
-                if await self._handle_chat(e):
-                    answered += 1
+                state = await self._handle_chat(e)
             except Exception:  # noqa: BLE001 — один диалог не должен ронять проход
                 logger.exception("Ошибка в диалоге {}", e.id)
-        logger.info("Чат: свежих {}, обработано (ответ/форма) {}", len(recent), answered)
+                continue
+            # Запоминаем статус+отпечаток (кроме временных сбоев — их переоткроем).
+            if state != _RETRY:
+                self._store.set_chat_state(
+                    e.id, state, fp, e.employer or "", (e.title or "")[:80]
+                )
+            if state in _ACTED_STATES:
+                acted += 1
+        logger.info(
+            "Чат: свежих {}, обработано {}, без изменений {}. Статусы БД: {}",
+            len(recent), acted, skipped, self._store.chat_states(),
+        )
 
     def _cleanup_targets(self, entries: list, skip: set) -> list:
         """Кандидаты на выход: отказ (любой давности) ИЛИ старше порога. Кроме skip."""
@@ -214,11 +235,12 @@ class ChatResponder:
         )
         return []
 
-    async def _handle_chat(self, entry) -> bool:
+    async def _handle_chat(self, entry) -> str:
+        """Обработать один чат и вернуть НАШ статус (см. _RETRY/_ACTED_STATES)."""
         chat_id = entry.id
         messages = await self._adapter.read_chat(chat_id)
         if not messages:
-            return False
+            return "idle"
         # ФОРМА для заполнения — приоритетно и независимо от статуса/автора: даже в
         # чатах «Собеседование» или от живого рекрутёра могут прислать гугл-форму.
         form_url = _find_form_url(messages)
@@ -227,33 +249,29 @@ class ChatResponder:
         last = messages[-1]
         # Реагируем, только если последнее сообщение — от работодателя (не наше).
         if last.author == "me":
-            return False
+            return "idle"
         # Назначено собеседование (и формы нет) — в чат не отвечаем.
         if _is_interview(entry.status):
             logger.info("Чат {}: назначено собеседование — не отвечаю", entry.employer or chat_id)
-            return False
-        # Отказ → выходим из чата (без ответа), чтобы разгрузить список диалогов.
-        # ВАЖНО: проверяем ДО гейта message_seen и НЕ помечаем сообщение — успешный
-        # выход сам убирает диалог из списка, а при неудаче (напр. не нашли кнопку)
-        # попробуем в следующий проход. Раньше отказ помечался прочитанным до попытки
-        # выхода: если выход падал — диалог «залипал» и больше не ретраился.
+            return "interview"
+        # Отказ → выходим из чата. При неудаче — _RETRY (переоткроем в след. проход).
         if self._is_rejection(last.text):
             try:
                 await self._adapter.leave_chat()
                 logger.info("🚪 Отказ — вышел из чата: {}", last.text[:60])
-                return True
+                return "left"
             except Exception:  # noqa: BLE001
                 logger.exception("Не удалось выйти из чата после отказа {}", chat_id)
-                return False
+                return _RETRY
         # Бот уже завершил опрос («ответы приняты» и т.п.) — отвечать не на что.
         if _looks_final(last.text):
             self._store.mark_message(last.id)
-            return False
+            return "final"
         if self._store.message_seen(last.id):
-            return False  # это сообщение уже обработано
+            return "idle"  # это сообщение уже обработано
         # Отвечаем на сообщения за последние 2 дня (сегодня/вчера).
         if not last.recent:
-            return False
+            return "idle"
         # Отвечаем ТОЛЬКО ботам-«ИИ-помощникам». Если написал живой рекрутёр (есть имя) —
         # не отвечаем автоматически, диалог ведёт пользователь сам.
         if _is_human_sender(last.author_name):
@@ -262,7 +280,7 @@ class ChatResponder:
                 chat_id, last.author_name,
             )
             self._store.mark_message(last.id)
-            return False
+            return "human"
 
         # Диалог-вопросник: бот задаёт вопросы по очереди. Отвечаем, ждём следующий
         # вопрос, снова отвечаем — ПОКА вопросы не закончатся, и лишь потом идём дальше.
@@ -294,13 +312,13 @@ class ChatResponder:
             if _is_human_sender(last.author_name):
                 logger.info("По ходу опроса написал человек ({}) — дальше сам", last.author_name)
                 break
-        return answered_any
+        return "answered" if answered_any else "idle"
 
-    async def _handle_form(self, chat_id: str, form_url: str) -> bool:
+    async def _handle_form(self, chat_id: str, form_url: str) -> str:
         """Заполнить (и, если разрешено, отправить) присланную гугл-форму. Один раз на чат."""
         key = f"form:{chat_id}"
         if self._store.message_seen(key):
-            return False  # эту форму в этом чате уже обрабатывали
+            return "form_done"  # эту форму в этом чате уже обрабатывали
         logger.info("📝 Чат {}: нашёл форму {} — заполняю", chat_id, form_url)
         res = await self._adapter.fill_form(
             form_url, self._form_answer, self._form_submit, self._cv_path
@@ -311,7 +329,7 @@ class ChatResponder:
             logger.info(
                 "📝 Форма в чате {}: {} (полей {})", chat_id, status, (res or {}).get("filled", 0)
             )
-            return True
+            return "form_done"
         if status == "needs_file":
             # текст заполнили, но есть загрузка файла (CV) — доделать вручную.
             self._store.mark_message(key)  # не перезаполнять каждый проход
@@ -319,7 +337,7 @@ class ChatResponder:
                 "⚠️ Форма в чате {}: заполнил текст, но нужна загрузка файла (CV) — "
                 "загрузи и отправь сам: {}", chat_id, form_url,
             )
-            return True
+            return "form_manual"
         if status == "submit_unconfirmed":
             # заполнили (и файл загрузили), но форма не отправилась — вероятно есть
             # незаполненные обязательные поля (нет данных в профиле). Доделать вручную.
@@ -328,7 +346,7 @@ class ChatResponder:
                 "⚠️ Форма в чате {}: заполнил, но не отправилась (возможно пустые "
                 "обязательные поля) — проверь и отправь сам: {}", chat_id, form_url,
             )
-            return True
+            return "form_manual"
         if status == "login_required":
             logger.warning(
                 "⚠️ Форма требует входа в Google — залогиньтесь: `autopilot login-google`. {}",
@@ -336,7 +354,7 @@ class ChatResponder:
             )
         else:
             logger.warning("Форма {} в чате {}: {}", form_url, chat_id, status)
-        return False
+        return _RETRY  # временный сбой — переоткроем в следующий проход
 
     # Факты Максима для анкет (одной строкой в промпт).
     _FORM_FACTS = (

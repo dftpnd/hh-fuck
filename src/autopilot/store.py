@@ -24,6 +24,18 @@ CREATE TABLE IF NOT EXISTS applications (
     letter     TEXT,
     created_at TEXT DEFAULT (datetime('now','localtime'))
 );
+-- Наш статус по каждому чату + «отпечаток» состояния ячейки списка на момент
+-- обработки. Если отпечаток не изменился — чат можно пропустить НЕ открывая
+-- (без read_chat и LLM). state: answered|form_done|form_manual|left|interview|
+-- human|final|idle (наше последнее сообщение/нечего делать).
+CREATE TABLE IF NOT EXISTS chats (
+    chat_id     TEXT PRIMARY KEY,
+    state       TEXT,
+    fingerprint TEXT,
+    employer    TEXT,
+    title       TEXT,
+    updated_at  TEXT DEFAULT (datetime('now','localtime'))
+);
 """
 
 
@@ -46,6 +58,35 @@ class Store:
             "INSERT OR IGNORE INTO handled_messages(message_id) VALUES (?)", (message_id,)
         )
         self._conn.commit()
+
+    # --- статусы чатов ---
+    def chat_fingerprint(self, chat_id: str) -> str | None:
+        """Сохранённый «отпечаток» состояния чата (None, если чат ещё не обрабатывали)."""
+        cur = self._conn.execute(
+            "SELECT fingerprint FROM chats WHERE chat_id = ?", (chat_id,)
+        )
+        row = cur.fetchone()
+        return row[0] if row else None
+
+    def set_chat_state(
+        self, chat_id: str, state: str, fingerprint: str,
+        employer: str = "", title: str = "",
+    ) -> None:
+        """Запомнить наш статус чата и отпечаток состояния ячейки на этот момент."""
+        self._conn.execute(
+            "INSERT INTO chats(chat_id, state, fingerprint, employer, title, updated_at) "
+            "VALUES (?, ?, ?, ?, ?, datetime('now','localtime')) "
+            "ON CONFLICT(chat_id) DO UPDATE SET "
+            "state=excluded.state, fingerprint=excluded.fingerprint, "
+            "employer=excluded.employer, title=excluded.title, updated_at=excluded.updated_at",
+            (chat_id, state, fingerprint, employer, title),
+        )
+        self._conn.commit()
+
+    def chat_states(self) -> dict[str, int]:
+        """Сводка по нашим статусам чатов, напр. {'answered': 5, 'left': 12}."""
+        cur = self._conn.execute("SELECT state, COUNT(*) FROM chats GROUP BY state")
+        return {row[0]: int(row[1]) for row in cur.fetchall()}
 
     # --- отклики на вакансии ---
     def has_application(self, vacancy_id: str) -> bool:
