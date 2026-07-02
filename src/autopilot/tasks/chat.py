@@ -136,6 +136,7 @@ class ChatResponder:
         guard: ActionGuard,
         prompts: Prompts,
         form_submit: bool = False,
+        cv_path=None,
     ) -> None:
         self._adapter = adapter
         self._brain = brain
@@ -144,6 +145,8 @@ class ChatResponder:
         self._prompts = prompts
         # Отправлять ли заполненную Google-форму (в dry-run — только заполнять).
         self._form_submit = form_submit
+        # Путь к резюме для загрузки в поле файла анкеты (если файл существует).
+        self._cv_path = cv_path
 
     async def run_once(self) -> None:
         """Пройти по всем диалогам за последние 2 дня и ответить тем, кто ждёт ответа.
@@ -299,7 +302,9 @@ class ChatResponder:
         if self._store.message_seen(key):
             return False  # эту форму в этом чате уже обрабатывали
         logger.info("📝 Чат {}: нашёл форму {} — заполняю", chat_id, form_url)
-        res = await self._adapter.fill_form(form_url, self._form_answer, self._form_submit)
+        res = await self._adapter.fill_form(
+            form_url, self._form_answer, self._form_submit, self._cv_path
+        )
         status = (res or {}).get("status")
         if status in ("submitted", "filled"):
             self._store.mark_message(key)
@@ -313,6 +318,15 @@ class ChatResponder:
             logger.warning(
                 "⚠️ Форма в чате {}: заполнил текст, но нужна загрузка файла (CV) — "
                 "загрузи и отправь сам: {}", chat_id, form_url,
+            )
+            return True
+        if status == "submit_unconfirmed":
+            # заполнили (и файл загрузили), но форма не отправилась — вероятно есть
+            # незаполненные обязательные поля (нет данных в профиле). Доделать вручную.
+            self._store.mark_message(key)
+            logger.warning(
+                "⚠️ Форма в чате {}: заполнил, но не отправилась (возможно пустые "
+                "обязательные поля) — проверь и отправь сам: {}", chat_id, form_url,
             )
             return True
         if status == "login_required":

@@ -33,8 +33,66 @@ def _match(choice: str, options: list[str]) -> int:
     return -1
 
 
+async def _cv_attached(item) -> bool:
+    """В поле файла уже есть прикреплённый файл (кнопка-чип с именем .pdf/.doc/.docx)."""
+    for b in await item.query_selector_all("[role=button]"):
+        t = ((await b.inner_text()) or "").strip().lower()
+        if t.endswith((".pdf", ".doc", ".docx", ".rtf")):
+            return True
+    return False
+
+
+async def _upload_cv(page, item, cv_path) -> bool:
+    """Загрузить файл в поле Google Forms: «Добавить файл» → Drive-пикер → input[type=file].
+
+    Успех определяем по появлению чипа с именем файла (диалог-пикер НЕ закрывается).
+    Идемпотентно: если файл уже прикреплён — сразу True.
+    """
+    if await _cv_attached(item):
+        return True
+    # нажать именно «Добавить файл» (первая кнопка может быть чипом уже прикреплённого)
+    add_btn = None
+    for b in await item.query_selector_all("[role=button]"):
+        t = ((await b.inner_text()) or "").strip().lower()
+        if "добавить файл" in t or "add file" in t:
+            add_btn = b
+            break
+    if not add_btn:
+        btns = await item.query_selector_all("[role=button]")
+        add_btn = btns[-1] if btns else None
+    if not add_btn:
+        return False
+    await add_btn.click()
+
+    file_input = None
+    for _ in range(24):  # ждём Drive-пикер и файловый input в нём
+        await page.wait_for_timeout(500)
+        for fr in page.frames:
+            if "docs.google.com/picker" in (fr.url or ""):
+                try:
+                    fi = await fr.query_selector("input[type=file]")
+                except Exception:  # noqa: BLE001
+                    fi = None
+                if fi:
+                    file_input = fi
+                    break
+        if file_input:
+            break
+    if not file_input:
+        logger.warning("gform: не нашёл файловый input в Drive-пикере")
+        return False
+    await file_input.set_input_files(str(cv_path))
+    for _ in range(40):  # ждём, пока появится чип с именем файла (загрузка завершилась)
+        await page.wait_for_timeout(1000)
+        if await _cv_attached(item):
+            return True
+    logger.warning("gform: файл не прикрепился вовремя")
+    return False
+
+
 async def fill_google_form(
-    context, url: str, answer: Callable[[str, list[str], str], str], submit: bool
+    context, url: str, answer: Callable[[str, list[str], str], str], submit: bool,
+    cv_path=None,
 ) -> dict:
     """Заполнить и (если submit) отправить Google-форму по ссылке url.
 
@@ -70,13 +128,16 @@ async def fill_google_form(
                 "input[type=text], input[type=email], input[type=tel], textarea"
             )
             # Загрузка файла: нет обычных полей, но есть кнопка «Добавить файл»/«Add file».
-            # Автоматически залить файл не можем (нужен Drive-пикер + сам файл) — помечаем.
             is_file = not (text_input or radios or checks or listbox) and bool(
                 await it.query_selector("[role=button]")
             )
             if is_file:
-                file_uploads += 1
-                logger.info("gform: поле загрузки файла — пропускаю: {}", q[:50])
+                if cv_path and cv_path.exists() and await _upload_cv(page, it, cv_path):
+                    filled += 1
+                    logger.info("gform: загрузил CV в поле: {}", q[:50])
+                else:
+                    file_uploads += 1
+                    logger.info("gform: поле файла без CV — пропуск: {}", q[:50])
                 continue
 
             try:

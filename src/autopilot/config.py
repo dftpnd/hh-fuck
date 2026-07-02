@@ -30,6 +30,8 @@ class Settings(BaseSettings):
     # пути
     browser_profile_dir: Path = Path("./data/browser-profile")
     db_path: Path = Path("./data/autopilot.db")
+    # Резюме для загрузки в анкеты (Google Forms с полем «прикрепить CV»).
+    cv_path: Path = Path("./data/cv.pdf")
     # По умолчанию показываем окно браузера и замедляем действия, чтобы человек
     # видел, что делает бот. В Docker/без дисплея выставьте HEADLESS=true.
     headless: bool = False

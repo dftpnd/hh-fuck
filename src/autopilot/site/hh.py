@@ -342,9 +342,9 @@ class HhAdapter:
         await page.locator(_Sel.chat_send).first.click()
         logger.info("hh: отправлен ответ в чат")
 
-    async def fill_form(self, url, answer, submit: bool) -> dict:
+    async def fill_form(self, url, answer, submit: bool, cv_path=None) -> dict:
         """Открыть Google-форму в новой вкладке (того же контекста) и заполнить её."""
-        return await fill_google_form(self._page.context, url, answer, submit)
+        return await fill_google_form(self._page.context, url, answer, submit, cv_path)
 
     async def leave_chat(self) -> None:
         """Выйти из СЕЙЧАС открытого диалога (меню «три точки» → «Покинуть чат»)."""
