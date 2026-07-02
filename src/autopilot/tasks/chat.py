@@ -266,33 +266,36 @@ class ChatResponder:
         True — если реально ответили (нажали/отправили). Сообщение НЕ помечает —
         это делает вызывающий цикл при успехе.
         """
-        # Кнопки быстрого ответа приоритетнее: бот часто ждёт именно нажатия.
+        # Если поле ввода доступно — отвечаем ТЕКСТОМ. Кнопки в чате hh — это, как
+        # правило, быстрые ВОПРОСЫ кандидата (FAQ: «Где место работы?»/«Какая схема
+        # оплаты?»), а НЕ ответы на вопрос бота; жать их нельзя (это «задавало бы
+        # вопросы» и не отвечает по сути).
+        if await self._adapter.can_send_text():
+            reply = self._brain.complete(
+                system=self._prompts.chat_system,
+                user=(
+                    "Переписка с работодателем (снизу — новее):\n"
+                    + self._transcript(messages)
+                    + "\n\nНапиши ответ на последнее сообщение работодателя."
+                ),
+            )
+            approved = await self._guard.allow(
+                kind="ответ в чат", context=last.text, proposed=reply
+            )
+            if not approved:
+                return False
+            await self._adapter.send_chat_reply(reply)
+            logger.info("✅ Ответил в чате на: {}", last.text[:60])
+            return True
+
+        # Поля ввода нет — только тогда пробуем кнопки-ОТВЕТЫ (не вопросы, без «?»).
         quick = await self._adapter.chat_quick_replies()
-        if quick:
-            return await self._reply_with_button(chat_id, messages, last, quick)
-
-        # Свободный текст — только если поле ввода доступно (иначе диалог закрыт).
-        if not await self._adapter.can_send_text():
-            logger.info("Чат {}: поле ввода недоступно — пропускаю", chat_id)
-            self._store.mark_message(last.id)  # не ретраить каждый проход
-            return False
-
-        reply = self._brain.complete(
-            system=self._prompts.chat_system,
-            user=(
-                "Переписка с работодателем (снизу — новее):\n"
-                + self._transcript(messages)
-                + "\n\nНапиши ответ на последнее сообщение работодателя."
-            ),
-        )
-        approved = await self._guard.allow(
-            kind="ответ в чат", context=last.text, proposed=reply
-        )
-        if not approved:
-            return False
-        await self._adapter.send_chat_reply(reply)
-        logger.info("✅ Ответил в чате на: {}", last.text[:60])
-        return True
+        answers = [q for q in quick if q and not q.strip().endswith("?")]
+        if answers:
+            return await self._reply_with_button(chat_id, messages, last, answers)
+        logger.info("Чат {}: нет поля ввода и кнопок-ответов — пропускаю", chat_id)
+        self._store.mark_message(last.id)  # не ретраить каждый проход
+        return False
 
     async def _reply_with_button(
         self, chat_id: str, messages: list[ChatMessage], last: ChatMessage,

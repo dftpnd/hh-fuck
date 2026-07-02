@@ -258,11 +258,17 @@ class HhAdapter:
                 if(d){const dt=(d.innerText||'').trim(); if(dt) curDate=dt;}
                 const m=(c.getAttribute('data-qa')||'').match(/chatik-chat-message-(\d+)/);
                 const t=c.querySelector("[data-qa='chat-bubble-text']")||c.querySelector("[data-qa$='-text']");
-                const mine=!!c.closest("[class*='message_my']")||!!c.querySelector("[data-qa^='chat-bubble-icon']");
+                // «Наше» сообщение = пузырь message_my / chat-bubble_outgoing / правый
+                // хвост (это ПОТОМКИ контейнера — нужен querySelector, не closest!).
+                // Иконку/аватар как признак НЕ используем: аватар есть и у входящих
+                // (ИИ-помощник), из-за чего раньше ВСЕ сообщения считались нашими и
+                // чат с помощником игнорился.
+                const mine=!!c.querySelector("[class*='message_my'],[class*='chat-bubble_outgoing'],[class*='with-right-tail']");
                 const cd=curDate.toLowerCase();
-                // Имя автора: у сообщений человека-рекрутёра есть chat-bubble-author-name;
-                // у сообщений бота имени нет (либо это «ИИ-помощник»).
-                const nm=((c.querySelector("[class*='chat-bubble-author-name']")||{}).innerText||'').trim();
+                // Имя автора: подпись сообщения ЛИБО aria-label аватара (у ИИ-помощника
+                // и рекрутёра надёжнее — подпись бывает только на первом в группе).
+                let nm=((c.querySelector("[class*='chat-bubble-author-name']")||{}).innerText||'').trim();
+                if(!nm){const av=c.querySelector("[class*='magritte-avatar'][aria-label]"); if(av) nm=(av.getAttribute('aria-label')||'').trim();}
                 out.push({id:m?m[1]:'', text:(t&&t.innerText||'').trim(), mine, name:nm,
                           today: cd==='сегодня',
                           recent: cd==='сегодня'||cd==='вчера'});
