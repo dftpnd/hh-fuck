@@ -1,0 +1,212 @@
+"""Операции с вакансиями hh (SRP: выдача, чтение вакансии, отклик).
+
+Работает в главном окне (окно поиска). Отклик — цепочка: прямой URL формы →
+проверка «уже откликались» → сопроводительное → вопросы работодателя → submit.
+"""
+from __future__ import annotations
+
+import random
+from typing import Callable
+
+from loguru import logger
+from playwright.async_api import Page, TimeoutError as PWTimeout
+
+from ..config import SiteConfig
+from .base import AlreadyApplied, Listing, ResponseNeedsQuestions
+from .hh_selectors import Sel, match_option, vacancy_id
+
+
+class HhListingsOps:
+    def __init__(self, main_page: Page, cfg: SiteConfig) -> None:
+        self._page = main_page
+        self._cfg = cfg
+
+    async def open_listings(self) -> None:
+        await self._page.goto(self._cfg.listings_url, wait_until="domcontentloaded")
+
+    async def read_listings(self) -> list[Listing]:
+        """Собирает вакансии с нескольких страниц выдачи (hh пагинирует по ~20)."""
+        result: list[Listing] = []
+        seen: set[str] = set()
+        for p in range(max(1, self._cfg.max_pages)):
+            await self._page.goto(self._page_url(p), wait_until="domcontentloaded")
+            # Ждём, пока SERP дорисует карточки (hh подгружает их JS после
+            # domcontentloaded), иначе locator().all() вернёт пусто и проход оборвётся.
+            try:
+                await self._page.locator(Sel.card).first.wait_for(
+                    state="attached", timeout=15000
+                )
+            except PWTimeout:
+                break  # карточек нет и через 15с — выдача закончилась
+            cards = await self._page.locator(Sel.card).all()
+            if not cards:
+                break
+            new_on_page = 0
+            for card in cards:
+                listing = await self._extract_card(card)
+                if listing is None or listing.id in seen:
+                    continue
+                seen.add(listing.id)
+                result.append(listing)
+                new_on_page += 1
+            if new_on_page == 0:
+                break  # только дубли — дальше смысла нет
+            await self._page.wait_for_timeout(random.randint(800, 2200))  # пауза перелистывания
+        logger.debug("hh: собрано вакансий: {}", len(result))
+        return result
+
+    def _page_url(self, page_index: int) -> str:
+        sep = "&" if "?" in self._cfg.listings_url else "?"
+        return f"{self._cfg.listings_url}{sep}page={page_index}"
+
+    async def _extract_card(self, card) -> Listing | None:
+        title_link = card.locator(Sel.card_title).first
+        try:
+            title = (await title_link.inner_text()).strip()
+            href = (await title_link.get_attribute("href")) or ""
+        except PWTimeout:
+            return None  # карточка без ссылки (реклама и т.п.)
+        if not href:
+            return None
+        body = await self._card_summary(card, title)
+        return Listing(id=vacancy_id(href), title=title, body=body, url=href)
+
+    async def _card_summary(self, card, title: str) -> str:
+        """Компактное описание из видимого текста карточки (полного текста на выдаче нет)."""
+        try:
+            raw = await card.inner_text()
+        except PWTimeout:
+            return ""
+        skip = {title, "Откликнуться", "Показать контакты", "Смотреть контакты"}
+        lines = (ln.strip() for ln in raw.splitlines())
+        parts = [ln for ln in lines if ln and ln not in skip]
+        return " · ".join(dict.fromkeys(parts))  # dedupe, сохраняя порядок
+
+    async def read_listing_details(self, listing: Listing) -> str:
+        """Открывает вакансию в НОВОЙ вкладке, читает полное описание, закрывает."""
+        if not listing.url:
+            return ""
+        # Фокусируем окно поиска, чтобы вкладка открылась в нём, а не в окне чата.
+        await self._page.bring_to_front()
+        page = await self._page.context.new_page()
+        try:
+            await page.goto(listing.url, wait_until="domcontentloaded", timeout=30000)
+            await page.wait_for_timeout(random.randint(1500, 4500))  # «время на чтение»
+            desc = page.locator(Sel.vacancy_description).first
+            if await desc.count() == 0:
+                logger.warning("hh: описание не найдено для '{}'", listing.title)
+                return ""
+            return (await desc.inner_text()).strip()
+        except PWTimeout:
+            logger.warning("hh: не удалось открыть вакансию '{}'", listing.title)
+            return ""
+        finally:
+            await page.close()
+
+    async def respond_to_listing(
+        self, listing: Listing, text: str, answer_question: Callable[[str], str]
+    ) -> None:
+        vid = listing.id if listing.id.isdigit() else vacancy_id(listing.url)
+        await self._page.goto(
+            Sel.response_url.format(vid=vid), wait_until="domcontentloaded"
+        )
+        await self._page.wait_for_timeout(600)
+
+        # Уже откликались (нет в нашей БД) — hh не покажет форму → мягкий пропуск.
+        if await self._already_responded():
+            logger.info("hh: на '{}' уже был отклик — пропускаю", listing.title)
+            raise AlreadyApplied(listing.title)
+
+        # Возможная модалка «другой регион/резюме» — подтверждаем.
+        await self._click_if_present(Sel.relocation_confirm, timeout=2000)
+        # Раскрываем поле сопроводительного («Добавить»).
+        await self._click_if_present(Sel.letter_toggle, timeout=3000)
+
+        letter = self._page.locator(Sel.letter_input).first
+        try:
+            await letter.wait_for(state="visible", timeout=5000)
+            await letter.fill(text)
+        except PWTimeout:
+            logger.warning(
+                "hh: поле сопроводительного не появилось для '{}' — отклик без письма",
+                listing.title,
+            )
+
+        await self._fill_questions(listing, answer_question)
+
+        submit = self._page.locator(Sel.letter_submit).first
+        await submit.wait_for(state="visible", timeout=5000)
+        # Даём кнопке до ~3с включиться (валидация асинхронная). Не активна — пропускаем.
+        for _ in range(6):
+            if await submit.is_enabled():
+                break
+            await self._page.wait_for_timeout(500)
+        else:
+            raise ResponseNeedsQuestions(listing.title)
+
+        await submit.click()
+        logger.info("hh: отправлен отклик на '{}'", listing.title)
+
+    async def _already_responded(self) -> bool:
+        """На странице отклика видно, что мы уже откликались на эту вакансию."""
+        try:
+            return await self._page.evaluate(
+                r"()=>/вы откликнулись|уже отклик|отклик отправлен|отклик уже отправлен/i"
+                r".test(document.body.innerText||'')"
+            )
+        except Exception:  # noqa: BLE001
+            return False
+
+    async def _fill_questions(
+        self, listing: Listing, answer_question: Callable[[str, list[str]], str]
+    ) -> None:
+        blocks = self._page.locator(Sel.task_block)
+        n = await blocks.count()
+        if n == 0:
+            return
+        logger.info("hh: вопросов работодателя на '{}': {}", listing.title, n)
+        for i in range(n):
+            block = blocks.nth(i)
+            question = await self._question_text(block)
+            options = block.locator(Sel.task_option)
+            m = await options.count()
+
+            # 1) выбор варианта (радио) — приоритетнее: рядом бывает скрытая textarea «другое».
+            if m > 0:
+                texts = [(await options.nth(j).inner_text()).strip() for j in range(m)]
+                chosen = answer_question(question, texts)
+                idx = match_option(chosen, texts)
+                if idx < 0:
+                    raise ResponseNeedsQuestions(
+                        f"{listing.title}: не выбран вариант для «{question[:40]}» (LLM: «{chosen[:40]}»)"
+                    )
+                await options.nth(idx).click()
+                logger.info("hh: [выбор] «{}» -> «{}»", question[:55], texts[idx][:60])
+                continue
+
+            # 2) свободный текст (видимая textarea)
+            textarea = block.locator("textarea").first
+            if await textarea.count() > 0 and await textarea.is_visible():
+                answer = answer_question(question, [])
+                await textarea.fill(answer)
+                logger.info("hh: [текст] «{}» -> «{}»", question[:55], answer[:80])
+                continue
+
+            raise ResponseNeedsQuestions(
+                f"{listing.title}: неизвестный тип вопроса «{question[:40]}»"
+            )
+
+    async def _question_text(self, block) -> str:
+        tq = block.locator(Sel.task_question).first
+        if await tq.count():
+            return (await tq.inner_text()).strip()
+        raw = (await block.inner_text()).strip()
+        return raw.replace("Писать тут", "").strip()
+
+    async def _click_if_present(self, selector: str, timeout: int) -> None:
+        loc = self._page.locator(selector).first
+        try:
+            await loc.wait_for(state="visible", timeout=timeout)
+            await loc.click()
+        except PWTimeout:
+            return
