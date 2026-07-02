@@ -1,0 +1,25 @@
+[project]
+name = "work-autopilot"
+version = "0.1.0"
+description = "Автоматизация работы на сайте: ответы в чате и отклики на объявления через локальную LLM (Qwen/vLLM) + Playwright"
+requires-python = ">=3.12"
+dependencies = [
+    "playwright>=1.44",
+    "openai>=1.30",
+    "pydantic>=2.7",
+    "pydantic-settings>=2.3",
+    "pyyaml>=6.0",
+    "loguru>=0.7",
+    "apscheduler>=3.10",
+    "tenacity>=8.3",
+]
+
+[project.scripts]
+autopilot = "autopilot.__main__:main"
+
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools.packages.find]
+where = ["src"]

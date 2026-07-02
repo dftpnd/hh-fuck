@@ -1,0 +1,53 @@
+# Конфиг конкретного сайта: селекторы и промпты вынесены сюда,
+# чтобы менять поведение без правки кода. Скопируйте в config/config.yaml.
+
+site:
+  name: example
+  # Как часто (в секундах) опрашивать чат и искать объявления
+  chat_poll_seconds: 30
+  listings_poll_seconds: 300
+
+  # URL-ы разделов
+  chat_url: "https://example.com/chat"
+  listings_url: "https://example.com/listings?sort=new"
+
+  # CSS/текстовые селекторы Playwright. ЗАПОЛНИТЕ под реальный сайт.
+  selectors:
+    # чат
+    chat_thread: "[data-testid='chat-thread']"
+    chat_message: "[data-testid='message']"
+    chat_message_author: ".author"
+    chat_message_text: ".text"
+    chat_input: "textarea[name='message']"
+    chat_send_button: "button[type='submit']"
+    # объявления
+    listing_card: "[data-testid='listing-card']"
+    listing_title: ".listing-title"
+    listing_body: ".listing-body"
+    listing_link: "a.listing-link"
+    listing_respond_button: "button.respond"
+    listing_response_input: "textarea[name='response']"
+    listing_response_submit: "button.send-response"
+
+# Фильтр объявлений: отвечаем только на подходящие
+listings_filter:
+  # ключевые слова (любое совпадение -> кандидат). Пусто = все.
+  include_keywords: []
+  exclude_keywords: []
+  max_per_run: 5   # не откликаться больше N за один проход (анти-спам)
+
+# Промпты для LLM
+prompts:
+  chat_system: |
+    Ты — ассистент, который отвечает в чате на сайте от лица владельца аккаунта.
+    Отвечай кратко, по-деловому и по-русски. Не выдумывай фактов, которых не знаешь.
+    Если для ответа нужна информация, которой у тебя нет, вежливо задай уточняющий вопрос.
+
+  listing_system: |
+    Ты пишешь короткий отклик на объявление от лица соискателя.
+    Пиши по-русски, вежливо и по делу, 2-4 предложения, без воды.
+    Подчеркни релевантность и предложи следующий шаг (созвон/детали).
+
+  listing_relevance: |
+    Оцени, стоит ли откликаться на это объявление, исходя из профиля владельца.
+    Ответь строго JSON: {"relevant": true|false, "reason": "..."}.

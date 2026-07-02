@@ -1,0 +1,19 @@
+services:
+  autopilot:
+    build: .
+    env_file: .env
+    volumes:
+      # persistent-профиль браузера (логин) и SQLite сохраняются на хосте
+      - ./data:/app/data
+      # конфиг сайта редактируется на хосте без пересборки
+      - ./config/config.yaml:/app/config/config.yaml:ro
+    environment:
+      # в контейнере всегда headless
+      HEADLESS: "true"
+    # чтобы дотянуться до локального vLLM, если он на этом же хосте
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    restart: unless-stopped
+    # для approval-режима нужен stdin; в бою обычно REQUIRE_APPROVAL=false
+    stdin_open: true
+    tty: true
