@@ -33,7 +33,10 @@ async def _build(session: BrowserSession, settings: Settings, bundle: SiteBundle
         brain, bundle.prompts.question_answer, bundle.prompts.question_review
     )
 
-    chat = ChatResponder(adapter, brain, store, guard, bundle.prompts)
+    # form_submit: реально отправлять заполненную форму только вне dry-run.
+    chat = ChatResponder(
+        adapter, brain, store, guard, bundle.prompts, form_submit=not settings.dry_run
+    )
     listings = ListingHunter(
         adapter, brain, store, guard, bundle.prompts, bundle.listings_filter,
         reviewer, answerer,

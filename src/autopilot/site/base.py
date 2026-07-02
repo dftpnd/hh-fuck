@@ -73,6 +73,9 @@ class SiteAdapter(Protocol):
     # Пройти список сверху вниз и выйти из всех отказов + чатов старше max_age_days,
     # кликая по видимым ячейкам (без прыжков наверх). Возвращает {'left','failed'}.
     async def leave_stale_chats(self, max_age_days: int) -> dict: ...
+    # Открыть Google-форму по ссылке и заполнить её через answer(q, options, kind),
+    # затем (если submit) отправить. Возвращает {'status', 'filled'}.
+    async def fill_form(self, url, answer, submit: bool) -> dict: ...
 
     # --- объявления ---
     async def open_listings(self) -> None: ...

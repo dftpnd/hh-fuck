@@ -3,6 +3,7 @@
 Команды:
   autopilot login   — открыть браузер (headful) для ручной авторизации на сайте.
                       Логин сохранится в persistent-профиле, повторно не нужен.
+  autopilot login-google — разовый вход в Google (для гугл-форм с обязательным входом).
   autopilot once    — один проход (чат + объявления). Для отладки селекторов.
   autopilot run     — постоянная работа по расписанию.
   autopilot cleanup — выйти из чатов с отказом и старше 2 недель (--dry: только показать).
@@ -20,13 +21,13 @@ from .logging_setup import setup_logging
 from .orchestrator import run_cleanup, run_forever, run_once
 
 
-async def _login(settings: Settings) -> None:
+async def _login(settings: Settings, url: str) -> None:
     # headless принудительно выключаем: логинимся руками
     async with BrowserSession(
         settings.browser_profile_dir, headless=False, slow_mo_ms=settings.browser_slow_mo_ms
     ) as session:
         page = await session.page()
-        await page.goto(settings.site_url)
+        await page.goto(url)
         logger.info(
             "Авторизуйтесь в открытом окне. Когда закончите — нажмите Enter здесь."
         )
@@ -36,7 +37,9 @@ async def _login(settings: Settings) -> None:
 def main() -> None:
     parser = argparse.ArgumentParser(prog="autopilot")
     parser.add_argument(
-        "command", choices=["login", "once", "run", "cleanup"], help="что делать"
+        "command",
+        choices=["login", "login-google", "once", "run", "cleanup"],
+        help="что делать",
     )
     parser.add_argument("--log-level", default="INFO")
     parser.add_argument(
@@ -49,7 +52,11 @@ def main() -> None:
     settings = Settings()
 
     if args.command == "login":
-        asyncio.run(_login(settings))
+        asyncio.run(_login(settings, settings.site_url))
+        return
+    if args.command == "login-google":
+        # разовый вход в Google в профиль бота — нужен для гугл-форм с обязательным входом
+        asyncio.run(_login(settings, "https://accounts.google.com/"))
         return
 
     bundle = load_site_bundle(settings.config_path)

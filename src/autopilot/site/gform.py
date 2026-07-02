@@ -1,0 +1,133 @@
+"""Заполнение Google Forms через Playwright.
+
+Открывает форму в новой вкладке, проходит по вопросам (текст/радио/чекбокс/список),
+отвечает через переданный колбэк answer(question, options, kind) и (опционально)
+жмёт «Отправить». Ответы за нас формирует вызывающий код (LLM+профиль) — здесь
+только DOM-механика Google Forms.
+
+ВНИМАНИЕ: селекторы Google Forms относительно стабильны, но верстка может меняться —
+проверять на реальной (залогиненной) форме. Формы с обязательным входом в Google
+работают только если профиль браузера залогинен в Google-аккаунт.
+"""
+from __future__ import annotations
+
+from typing import Callable
+
+from loguru import logger
+
+_SUBMIT_TEXTS = ("отправить", "submit")
+_DONE_RE = "ваш ответ записан|ответ записан|your response has been recorded"
+
+
+def _match(choice: str, options: list[str]) -> int:
+    """Индекс варианта, к которому относится ответ. -1 если не сопоставили."""
+    norm = lambda s: " ".join((s or "").lower().split())  # noqa: E731
+    c = norm(choice)
+    for i, o in enumerate(options):
+        if norm(o) == c:
+            return i
+    for i, o in enumerate(options):  # мягкое вхождение
+        on = norm(o)
+        if on and (on in c or c in on):
+            return i
+    return -1
+
+
+async def fill_google_form(
+    context, url: str, answer: Callable[[str, list[str], str], str], submit: bool
+) -> dict:
+    """Заполнить и (если submit) отправить Google-форму по ссылке url.
+
+    answer(question, options, kind) -> str: kind='text' (свободный ответ) либо
+    'choice' (выбрать один из options, вернуть текст варианта).
+    Возвращает {'status': submitted|filled|submit_unconfirmed|login_required|
+    no_fields|error, 'filled': N}.
+    """
+    page = await context.new_page()
+    try:
+        await page.bring_to_front()  # показать форму (headful)
+        await page.goto(url, wait_until="domcontentloaded", timeout=45000)
+        await page.wait_for_timeout(3000)
+        if "accounts.google.com" in page.url:
+            logger.warning("gform: форма требует входа в Google — {}", url)
+            return {"status": "login_required", "filled": 0}
+
+        items = await page.query_selector_all("[role=listitem]")
+        filled = 0
+        for it in items:
+            head = await it.query_selector("[role=heading]")
+            if not head:
+                continue
+            q = (await head.inner_text()).strip()
+            if not q:
+                continue
+
+            radios = await it.query_selector_all("[role=radio]")
+            checks = await it.query_selector_all("[role=checkbox]")
+            listbox = await it.query_selector("[role=listbox]")
+            text_input = await it.query_selector(
+                "input[type=text], input[type=email], input[type=tel], textarea"
+            )
+
+            try:
+                if radios:
+                    opts = [await r.get_attribute("aria-label") for r in radios]
+                    opts = [o for o in opts if o]
+                    idx = _match(answer(q, opts, "choice"), opts)
+                    if idx >= 0:
+                        await radios[idx].click()
+                        filled += 1
+                elif listbox:
+                    await listbox.click()
+                    await page.wait_for_timeout(500)
+                    optels = await page.query_selector_all("[role=option]")
+                    opts = [(await o.inner_text()).strip() for o in optels]
+                    keep = [(o, e) for o, e in zip(opts, optels) if o and "выбер" not in o.lower()]
+                    idx = _match(answer(q, [o for o, _ in keep], "choice"), [o for o, _ in keep])
+                    if idx >= 0:
+                        await keep[idx][1].click()
+                        filled += 1
+                    else:
+                        await page.keyboard.press("Escape")
+                elif checks:
+                    opts = [await c.get_attribute("aria-label") for c in checks]
+                    opts = [o for o in opts if o]
+                    idx = _match(answer(q, opts, "choice"), opts)
+                    if idx >= 0:
+                        await checks[idx].click()
+                        filled += 1
+                elif text_input:
+                    val = (answer(q, [], "text") or "").strip()
+                    if val:
+                        await text_input.fill(val)
+                        filled += 1
+            except Exception:  # noqa: BLE001 — один вопрос не должен ронять всю форму
+                logger.exception("gform: не смог заполнить вопрос: {}", q[:60])
+
+        logger.info("gform: заполнено полей {} из {}", filled, len(items))
+        if filled == 0:
+            return {"status": "no_fields", "filled": 0}
+        if not submit:
+            logger.info("gform: отправка ОТКЛЮЧЕНА — форма заполнена, submit не нажат")
+            return {"status": "filled", "filled": filled}
+
+        clicked = await page.evaluate(
+            """(texts)=>{
+              const els=[...document.querySelectorAll("[role=button], button, span")];
+              const b=els.find(x=>texts.some(t=>((x.innerText||'').trim().toLowerCase())===t));
+              if(b){b.click();return true;} return false;
+            }""",
+            list(_SUBMIT_TEXTS),
+        )
+        await page.wait_for_timeout(2500)
+        done = await page.evaluate(
+            f"()=>new RegExp('{_DONE_RE}','i').test(document.body.innerText||'')"
+        )
+        status = "submitted" if done else "submit_unconfirmed"
+        logger.info("gform: {} (кнопка нажата: {})", status, clicked)
+        return {"status": status, "filled": filled}
+    except Exception:  # noqa: BLE001
+        logger.exception("gform: ошибка при заполнении формы {}", url)
+        return {"status": "error", "filled": 0}
+    finally:
+        await page.close()

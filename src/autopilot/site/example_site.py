@@ -62,6 +62,9 @@ class ExampleSiteAdapter:
     async def leave_stale_chats(self, max_age_days: int) -> dict:  # noqa: D401 — не поддержано
         return {"left": 0, "failed": 0}
 
+    async def fill_form(self, url, answer, submit: bool) -> dict:  # noqa: D401 — не поддержано
+        return {"status": "error", "filled": 0}
+
     # --- объявления ---
     async def open_listings(self) -> None:
         await self._page.goto(self._cfg.listings_url, wait_until="domcontentloaded")

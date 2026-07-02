@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import asyncio
+import re
 
 from loguru import logger
 
@@ -60,6 +61,21 @@ _WAIT_REPLY_POLL_S = 3
 _MAX_QA_TURNS = 8
 # Метка от LLM: «отвечать не на что» (нет вопроса). Тогда бот молчит и идёт дальше.
 _NO_REPLY = "НЕ_ОТВЕЧАТЬ"
+
+# Ссылка на Google-форму в сообщении работодателя (иногда просят заполнить анкету).
+_FORM_URL_RE = re.compile(r"https?://(?:forms\.gle/\S+|docs\.google\.com/forms/\S+)")
+
+
+def _find_form_url(messages: list[ChatMessage]) -> str | None:
+    """Последняя ссылка на Google-форму в сообщениях работодателя (не наших)."""
+    found = None
+    for m in messages:
+        if m.author == "me":
+            continue
+        mm = _FORM_URL_RE.search(m.text or "")
+        if mm:
+            found = mm.group(0).rstrip(").,;")
+    return found
 # Фразы бота-работодателя, означающие, что вопросы закончились (отвечать больше не надо).
 _FINAL_MARKERS = (
     "ответы приняты", "ответ принят", "ваши ответы",
@@ -117,40 +133,36 @@ class ChatResponder:
         store: Store,
         guard: ActionGuard,
         prompts: Prompts,
+        form_submit: bool = False,
     ) -> None:
         self._adapter = adapter
         self._brain = brain
         self._store = store
         self._guard = guard
         self._prompts = prompts
+        # Отправлять ли заполненную Google-форму (в dry-run — только заполнять).
+        self._form_submit = form_submit
 
     async def run_once(self) -> None:
         """Пройти по всем диалогам за последние 2 дня и ответить тем, кто ждёт ответа.
 
-        Свежие диалоги — вверху списка; берём только те, где активность за 2 дня
-        (по времени ячейки: «HH:MM»=сегодня, «вчера»). Пропускаем чаты со статусом
-        «Собеседование» — если назначено собеседование, в чат не отвечаем.
+        Свежие диалоги — вверху списка; берём только те, где активность за 2 дня.
+        Статус «Собеседование» больше НЕ пропускаем сразу — сначала проверяем, нет ли
+        в чате ссылки на форму для заполнения (её надо заполнить даже при собеседовании).
         """
         await self._adapter.open_chat()
         entries = await self._adapter.chat_list_entries()
         recent = [e for e in entries if _within_2days(e.when_text)]
         logger.info("Диалогов всего {}, свежих (≤2д) {}", len(entries), len(recent))
 
-        answered = skipped_iv = 0
+        answered = 0
         for e in recent[:_MAX_RECENT_CHATS]:
-            if _is_interview(e.status):
-                skipped_iv += 1
-                logger.info("Чат {}: назначено собеседование — не отвечаю", e.employer or e.id)
-                continue
             try:
-                if await self._handle_chat(e.id):
+                if await self._handle_chat(e):
                     answered += 1
             except Exception:  # noqa: BLE001 — один диалог не должен ронять проход
                 logger.exception("Ошибка в диалоге {}", e.id)
-        logger.info(
-            "Чат: свежих {}, отвечено {}, пропущено собеседований {}",
-            len(recent), answered, skipped_iv,
-        )
+        logger.info("Чат: свежих {}, обработано (ответ/форма) {}", len(recent), answered)
 
     def _cleanup_targets(self, entries: list, skip: set) -> list:
         """Кандидаты на выход: отказ (любой давности) ИЛИ старше порога. Кроме skip."""
@@ -197,13 +209,23 @@ class ChatResponder:
         )
         return []
 
-    async def _handle_chat(self, chat_id: str) -> bool:
+    async def _handle_chat(self, entry) -> bool:
+        chat_id = entry.id
         messages = await self._adapter.read_chat(chat_id)
         if not messages:
             return False
+        # ФОРМА для заполнения — приоритетно и независимо от статуса/автора: даже в
+        # чатах «Собеседование» или от живого рекрутёра могут прислать гугл-форму.
+        form_url = _find_form_url(messages)
+        if form_url:
+            return await self._handle_form(chat_id, form_url)
         last = messages[-1]
         # Реагируем, только если последнее сообщение — от работодателя (не наше).
         if last.author == "me":
+            return False
+        # Назначено собеседование (и формы нет) — в чат не отвечаем.
+        if _is_interview(entry.status):
+            logger.info("Чат {}: назначено собеседование — не отвечаю", entry.employer or chat_id)
             return False
         # Отказ → выходим из чата (без ответа), чтобы разгрузить список диалогов.
         # ВАЖНО: проверяем ДО гейта message_seen и НЕ помечаем сообщение — успешный
@@ -268,6 +290,50 @@ class ChatResponder:
                 logger.info("По ходу опроса написал человек ({}) — дальше сам", last.author_name)
                 break
         return answered_any
+
+    async def _handle_form(self, chat_id: str, form_url: str) -> bool:
+        """Заполнить (и, если разрешено, отправить) присланную гугл-форму. Один раз на чат."""
+        key = f"form:{chat_id}"
+        if self._store.message_seen(key):
+            return False  # эту форму в этом чате уже обрабатывали
+        logger.info("📝 Чат {}: нашёл форму {} — заполняю", chat_id, form_url)
+        res = await self._adapter.fill_form(form_url, self._form_answer, self._form_submit)
+        status = (res or {}).get("status")
+        if status in ("submitted", "filled"):
+            self._store.mark_message(key)
+            logger.info(
+                "📝 Форма в чате {}: {} (полей {})", chat_id, status, (res or {}).get("filled", 0)
+            )
+            return True
+        if status == "login_required":
+            logger.warning(
+                "⚠️ Форма требует входа в Google — залогиньтесь: `autopilot login-google`. {}",
+                form_url,
+            )
+        else:
+            logger.warning("Форма {} в чате {}: {}", form_url, chat_id, status)
+        return False
+
+    def _form_answer(self, question: str, options: list[str], kind: str) -> str:
+        """Ответ на вопрос анкеты от лица Максима (LLM+профиль). kind: 'text'|'choice'."""
+        if kind == "choice" and options:
+            return self._brain.complete(
+                system=self._prompts.chat_system,
+                user=(
+                    f"Вопрос анкеты работодателя: {question}\n"
+                    f"Варианты: {' | '.join(options)}\n"
+                    "Выбери ОДИН подходящий вариант и ответь РОВНО его текстом, без пояснений."
+                ),
+            )
+        return self._brain.complete(
+            system=self._prompts.chat_system,
+            user=(
+                f"Вопрос анкеты работодателя: {question}\n"
+                "Ответь коротко и по делу от лица Максима, факты бери из профиля/условий. "
+                "Только ответ, без пояснений. Если это ФИО/контакты — используй: Максим "
+                "Грязнов, телефон 89178992303, почта lkdnvc@gmail.com, Telegram @dftpnd."
+            ),
+        )
 
     async def _answer_once(
         self, chat_id: str, messages: list[ChatMessage], last: ChatMessage
