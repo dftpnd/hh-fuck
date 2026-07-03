@@ -16,6 +16,28 @@ from .base import ChatEntry, ChatMessage, ResponseNeedsQuestions
 from .gform import fill_google_form
 from .hh_selectors import Sel, age_days, match_option
 
+# Чтение сообщений открытого диалога (вызывается дважды — «осадка», см. read_chat).
+_READ_MSGS_JS = r"""()=>{
+  const conts=document.querySelectorAll("[data-qa^='chatik-chat-message-']:not([data-qa$='-text'])");
+  let curDate='';
+  const out=[];
+  conts.forEach(c=>{
+    const d=c.querySelector("[class*='chat-date']");
+    if(d){const dt=(d.innerText||'').trim(); if(dt) curDate=dt;}
+    const m=(c.getAttribute('data-qa')||'').match(/chatik-chat-message-(\d+)/);
+    const t=c.querySelector("[data-qa='chat-bubble-text']")||c.querySelector("[data-qa$='-text']");
+    // «Наше» = message_my / chat-bubble_outgoing / правый хвост (ПОТОМКИ →
+    // querySelector, не closest). Аватар как признак НЕ используем — он есть и у входящих.
+    const mine=!!c.querySelector("[class*='message_my'],[class*='chat-bubble_outgoing'],[class*='with-right-tail']");
+    const cd=curDate.toLowerCase();
+    let nm=((c.querySelector("[class*='chat-bubble-author-name']")||{}).innerText||'').trim();
+    if(!nm){const av=c.querySelector("[class*='magritte-avatar'][aria-label]"); if(av) nm=(av.getAttribute('aria-label')||'').trim();}
+    out.push({id:m?m[1]:'', text:(t&&t.innerText||'').trim(), mine, name:nm,
+              today: cd==='сегодня', recent: cd==='сегодня'||cd==='вчера'});
+  });
+  return out.filter(x=>x.id && x.text);
+}"""
+
 
 class HhChatOps:
     def __init__(self, main_page: Page, cfg: SiteConfig) -> None:
@@ -149,31 +171,15 @@ class HhChatOps:
         await page.bring_to_front()
         await cell.scroll_into_view_if_needed()
         await cell.click()
-        await page.wait_for_timeout(2000)
-        raw = await page.evaluate(
-            r"""()=>{
-              const conts=document.querySelectorAll("[data-qa^='chatik-chat-message-']:not([data-qa$='-text'])");
-              let curDate='';
-              const out=[];
-              conts.forEach(c=>{
-                const d=c.querySelector("[class*='chat-date']");
-                if(d){const dt=(d.innerText||'').trim(); if(dt) curDate=dt;}
-                const m=(c.getAttribute('data-qa')||'').match(/chatik-chat-message-(\d+)/);
-                const t=c.querySelector("[data-qa='chat-bubble-text']")||c.querySelector("[data-qa$='-text']");
-                // «Наше» = message_my / chat-bubble_outgoing / правый хвост (ПОТОМКИ →
-                // querySelector, не closest). Аватар как признак НЕ используем — он есть
-                // и у входящих (ИИ-помощник).
-                const mine=!!c.querySelector("[class*='message_my'],[class*='chat-bubble_outgoing'],[class*='with-right-tail']");
-                const cd=curDate.toLowerCase();
-                let nm=((c.querySelector("[class*='chat-bubble-author-name']")||{}).innerText||'').trim();
-                if(!nm){const av=c.querySelector("[class*='magritte-avatar'][aria-label]"); if(av) nm=(av.getAttribute('aria-label')||'').trim();}
-                out.push({id:m?m[1]:'', text:(t&&t.innerText||'').trim(), mine, name:nm,
-                          today: cd==='сегодня',
-                          recent: cd==='сегодня'||cd==='вчера'});
-              });
-              return out.filter(x=>x.id && x.text);
-            }"""
-        )
+        await page.wait_for_timeout(2500)
+        raw = await page.evaluate(_READ_MSGS_JS)
+        # «Осадка»: сообщения работодателя иногда дорисовываются на 1–3 с ПОЗЖЕ клика.
+        # Перечитываем и берём более полный тред — иначе прочитаем устаревший (без
+        # нового вопроса), чат ошибочно уйдёт в idle и застрянет в кэше статусов.
+        await page.wait_for_timeout(1500)
+        raw2 = await page.evaluate(_READ_MSGS_JS)
+        if len(raw2) > len(raw):
+            raw = raw2
         return [
             ChatMessage(
                 id=x["id"],
