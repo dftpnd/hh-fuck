@@ -94,3 +94,10 @@ contacts: |
   Telegram: @username
   Телефон: 80000000000
   Почта: you@example.com
+
+# Факты о себе для заполнения анкет/гугл-форм (личные данные держите ТОЛЬКО здесь,
+# в config.yaml — он в .gitignore, в код не попадает).
+form_facts: >-
+  имя — Имя Фамилия; телефон/WhatsApp — 80000000000; почта — you@example.com;
+  Telegram — @username; направление — Full-stack; стек — TypeScript, React, Node.js;
+  опыт — N лет; локация — город; зарплата — от N ₽; готов к любым формам оформления.

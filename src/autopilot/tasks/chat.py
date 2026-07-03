@@ -41,12 +41,13 @@ class ChatResponder:
         prompts: Prompts,
         form_submit: bool = False,
         cv_path=None,
+        form_facts: str = "",
     ) -> None:
         self._adapter = adapter
         self._store = store
         self._rejection = RejectionClassifier(brain)
         self._dialog = DialogResponder(adapter, brain, store, guard, prompts, self._rejection)
-        self._forms = FormHandler(adapter, brain, store, prompts, form_submit, cv_path)
+        self._forms = FormHandler(adapter, brain, store, prompts, form_submit, cv_path, form_facts)
         self._cleaner = ChatCleaner(adapter)
 
     async def cleanup_stale(self, dry_run: bool = False) -> list:

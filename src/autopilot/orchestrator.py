@@ -37,6 +37,7 @@ async def _build(session: BrowserSession, settings: Settings, bundle: SiteBundle
     chat = ChatResponder(
         adapter, brain, store, guard, bundle.prompts,
         form_submit=not settings.dry_run, cv_path=settings.cv_path,
+        form_facts=bundle.form_facts,
     )
     listings = ListingHunter(
         adapter, brain, store, guard, bundle.prompts, bundle.listings_filter,

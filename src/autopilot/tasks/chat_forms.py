@@ -16,20 +16,18 @@ from ..store import Store
 
 # Токен LLM «нет данных для поля» → поле оставить пустым (страховка → прочерк).
 _FORM_SKIP = "ПРОПУСТИТЬ"
-# Факты Максима для анкет (одной строкой в промпт).
-_FORM_FACTS = (
-    "имя — Максим Грязнов (англ. Maksim Gryaznov); телефон/WhatsApp — 89178992303; "
-    "почта — dev.maksim.gryaznov@gmail.com; Telegram — @dftpnd; направление — Full-stack; "
-    "стек — TypeScript, React, микрофронтенды, SSR, Node.js, Python; опыт — 15 лет; "
-    "локация — Иннополис; зарплата — от 200 000 ₽; готов к любым формам оформления; "
-    "семейное положение — женат."
+# Профиль по умолчанию БЕЗ личных контактов. Полные факты (имя/телефон/почта/…) —
+# в конфиге (SiteBundle.form_facts), чтобы личные данные не попадали в репозиторий.
+_DEFAULT_FACTS = (
+    "направление — Full-stack; стек — TypeScript, React, Node.js, Python; "
+    "опыт — 15 лет; формат — удалённо; готов к любым формам оформления."
 )
 
 
 class FormHandler:
     def __init__(
         self, adapter: SiteAdapter, brain: QwenBrain, store: Store, prompts: Prompts,
-        form_submit: bool, cv_path=None,
+        form_submit: bool, cv_path=None, facts: str = "",
     ) -> None:
         self._adapter = adapter
         self._brain = brain
@@ -37,6 +35,7 @@ class FormHandler:
         self._prompts = prompts
         self._form_submit = form_submit
         self._cv_path = cv_path
+        self._facts = facts or _DEFAULT_FACTS  # личные факты — из конфига form_facts
 
     async def handle(self, chat_id: str, form_url: str) -> str:
         """Заполнить (и, если разрешено, отправить) форму. Один раз на чат. Возвращает
@@ -72,14 +71,14 @@ class FormHandler:
         return "retry"  # временный сбой — переоткроем в следующий проход
 
     def _answer(self, question: str, options: list[str], kind: str) -> str:
-        """Значение ОДНОГО поля анкеты от лица Максима (LLM+факты). kind: 'text'|'choice'."""
+        """Значение ОДНОГО поля анкеты от лица кандидата (LLM+факты). kind: 'text'|'choice'."""
         if kind == "choice" and options:
             return self._brain.complete(
                 system=self._prompts.chat_system,
                 user=(
                     f"Поле-выбор в анкете: «{question}».\n"
                     f"Варианты: {' | '.join(options)}\n"
-                    f"Данные Максима: {_FORM_FACTS}\n"
+                    f"Данные кандидата: {self._facts}\n"
                     "Верни РОВНО текст одного подходящего варианта, без пояснений."
                 ),
             )
@@ -87,7 +86,7 @@ class FormHandler:
             system=self._prompts.chat_system,
             user=(
                 f"Заполни ОДНО поле анкеты работодателя. Название/вопрос поля: «{question}».\n"
-                f"Данные Максима: {_FORM_FACTS}\n"
+                f"Данные кандидата: {self._facts}\n"
                 "Верни ТОЛЬКО значение этого поля — коротко, на языке вопроса, БЕЗ повтора "
                 "вопроса, без пояснений и без лишних данных. Если поле просит только имя — "
                 "верни только имя; только контакт — только нужный контакт. "
