@@ -25,6 +25,22 @@ _MAX_QA_TURNS = 8
 # Метка от LLM «отвечать не на что» (нет вопроса) — тогда молчим и идём дальше.
 _NO_REPLY = "НЕ_ОТВЕЧАТЬ"
 
+# Маркеры ОТКРЫТОГО вопроса (просят рассказать/описать/перечислить/уточнить детали).
+# На такие отвечаем ТОЛЬКО текстом: сайт часто предлагает нерелевантные кнопки-заготовки
+# («У меня есть профильный опыт» на «на каких проектах и сколько времени NestJS?»).
+_OPEN_Q_MARKERS = (
+    "расскажи", "опиши", "поделит", "поделись", "объясни", "перечисли",
+    "приведите", "приведи", "на каких", "в каких", "каким образом", "с какими",
+    "какой опыт", "какие проекты", "что именно", "уточните",
+)
+# Длиннее этого ответ по существу не выразить короткой кнопкой-вариантом — отвечаем текстом.
+_BTN_MAX_ANSWER_LEN = 40
+
+
+def _is_open_question(text: str) -> bool:
+    low = (text or "").lower()
+    return any(m in low for m in _OPEN_Q_MARKERS)
+
 
 class DialogResponder:
     def __init__(
@@ -116,8 +132,12 @@ class DialogResponder:
             self._store.mark_message(last.id)
             return False
 
-        # Шаг 2 — сопоставить ответ с кнопкой-вариантом (если они есть).
-        btn = self._button_for_answer(reply, last.text, quick, allow_text=can_text) if quick else None
+        # Шаг 2 — кнопку рассматриваем ТОЛЬКО когда это уместно: есть кнопки И (поля ввода
+        # нет ИЛИ вопрос закрытый и ответ короткий). Открытый вопрос / развёрнутый ответ →
+        # всегда текст (кнопки-заготовки сайта часто не по теме).
+        btn = None
+        if quick and self._buttons_worth_trying(last.text, reply, can_text):
+            btn = self._button_for_answer(reply, last.text, quick, allow_text=can_text)
         if btn is not None:
             approved = await self._guard.allow(
                 kind="кнопка в чат", context=last.text, proposed=btn
@@ -147,15 +167,26 @@ class DialogResponder:
         self._store.mark_message(last.id)
         return False
 
+    @staticmethod
+    def _buttons_worth_trying(question: str, reply: str, can_text: bool) -> bool:
+        """Стоит ли вообще рассматривать кнопку-заготовку вместо текста.
+        Нет поля ввода → кнопка единственный способ (да). Иначе кнопка уместна ТОЛЬКО для
+        закрытого вопроса с коротким ответом; открытый вопрос или развёрнутый ответ → текст."""
+        if not can_text:
+            return True
+        if _is_open_question(question):
+            return False
+        return len(reply.strip()) <= _BTN_MAX_ANSWER_LEN
+
     def _button_for_answer(
         self, reply: str, question: str, quick: list[str], allow_text: bool
     ) -> str | None:
         """Кнопка, выражающая РОВНО ответ `reply`. None → отвечать текстом. Если поля ввода
         нет (allow_text=False), работодатель ЖДЁТ кнопку — выбираем наиболее близкую."""
         tail = (
-            "Если НИ ОДНА кнопка не выражает мой ответ — ответь РОВНО: ТЕКСТ."
+            "ответь РОВНО: ТЕКСТ."
             if allow_text else
-            "Поля ввода нет — работодатель ждёт кнопку: выбери НАИБОЛЕЕ близкую по смыслу."
+            "выбери НАИБОЛЕЕ близкую по смыслу кнопку (поля ввода нет, ждут кнопку)."
         )
         choice = self._brain.complete(
             system=self._prompts.chat_system,
@@ -163,8 +194,12 @@ class DialogResponder:
                 f"Вопрос работодателя: «{question}»\n"
                 f"Мой ответ по существу: «{reply}»\n\n"
                 f"Кнопки-варианты: {' | '.join(quick)}\n"
-                f"Если ОДНА кнопка выражает РОВНО мой ответ — верни её текст ДОСЛОВНО и "
-                f"ничего больше. {tail}"
+                "Кнопку выбирай ТОЛЬКО если вопрос закрытый (да/нет, выбор из вариантов) и "
+                "одна кнопка — ПОЛНЫЙ прямой ответ на него, равный моему ответу «более 3 лет» "
+                "для «опыт больше 3 лет?»). Общие фразы-заготовки («У меня есть профильный "
+                "опыт», «Могу работать в гибком графике», «Где место работы?») НЕ являются "
+                "ответом на конкретный вопрос — для них выбирай текст. "
+                f"Если подходящей кнопки нет — {tail}"
             ),
         )
         if allow_text and "ТЕКСТ" in choice.upper():
