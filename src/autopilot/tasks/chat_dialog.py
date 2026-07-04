@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import asyncio
+import re
 
 from loguru import logger
 
@@ -73,25 +74,66 @@ class DialogResponder:
     async def _answer_once(
         self, chat_id: str, messages: list[ChatMessage], last: ChatMessage
     ) -> bool:
-        """Ответить на текущее последнее сообщение бота: текстом или кнопкой. Пометку
-        сообщения делает вызывающий цикл при успехе."""
-        if await self._adapter.can_send_text():
-            reply = self._brain.complete(
-                system=self._prompts.chat_system,
-                user=(
-                    "Переписка с работодателем (снизу — новее):\n"
-                    + self._transcript(messages)
-                    + "\n\nОтветь на ПОСЛЕДНЕЕ сообщение работодателя, ТОЛЬКО если это "
-                    "вопрос, требующий ответа. Если вопроса нет (приветствие, "
-                    "благодарность, сообщение о завершении опроса / передаче резюме, "
-                    "любой текст без вопроса) — ответь РОВНО одним словом: "
-                    + _NO_REPLY + ". Ничего не выдумывай и не пиши вежливостей."
-                ),
+        """Ответить на последний вопрос работодателя — текстом или кнопкой. Пометку
+        сообщения делает вызывающий цикл при успехе.
+
+        ДВА ШАГА (важно для надёжности):
+          1) LLM отвечает на вопрос ПО СУЩЕСТВУ обычным текстом — кнопки ему НЕ показываем,
+             иначе он лениво хватает похоже звучащую FAQ-подсказку кандидата («У меня есть
+             профильный опыт») вместо конкретного ответа на «сколько лет?».
+          2) Если работодатель предложил кнопки-варианты — отдельным строгим вызовом
+             проверяем, выражает ли КАКАЯ-ТО кнопка РОВНО этот ответ («более 3 лет» для
+             «Да, опыт >3 лет»). Да → жмём кнопку (кнопочный вопрос текст не примет — был
+             цикл «Да»→переспрос). Нет → отвечаем текстом."""
+        quick = await self._adapter.chat_quick_replies()
+        can_text = await self._adapter.can_send_text()
+        if not quick and not can_text:
+            logger.info("Чат {}: ни кнопок, ни поля ввода — пропускаю", chat_id)
+            self._store.mark_message(last.id)
+            return False
+
+        # Шаг 1 — ответ по существу (кнопки не показываем).
+        reply = self._brain.complete(
+            system=self._prompts.chat_system,
+            user=(
+                "Переписка с работодателем (снизу — новее):\n"
+                + self._transcript(messages)
+                + "\n\nОтветь на ПОСЛЕДНЕЕ сообщение работодателя ПО СУЩЕСТВУ:\n"
+                "— если это вопрос — ответь на него;\n"
+                "— если это ПРИГЛАШЕНИЕ ответить на вопросы / продолжить диалог, но самого "
+                "вопроса ещё нет («ответьте, пожалуйста, на вопросы», «готовы продолжить?», "
+                "«напишите, если готовы») — коротко подтверди готовность РОВНО фразой: "
+                "«Да, готов ответить, задавайте вопросы»;\n"
+                "— если это подтверждение получения / благодарность / завершение опроса / "
+                "прощание / отказ (например «спасибо», «записал», «передам работодателю», "
+                "«ответы приняты», «с вами свяжутся») ИЛИ любой текст, где от нас ничего не "
+                "ждут — ответь РОВНО одним словом: " + _NO_REPLY + ".\n"
+                "Коротко, конкретно, без вымысла и вежливостей."
+            ),
+        )
+        if _NO_REPLY in reply.upper() or not reply.strip():
+            logger.info("Чат {}: вопроса нет — не отвечаю ({})", chat_id, last.text[:50])
+            self._store.mark_message(last.id)
+            return False
+
+        # Шаг 2 — сопоставить ответ с кнопкой-вариантом (если они есть).
+        btn = self._button_for_answer(reply, last.text, quick, allow_text=can_text) if quick else None
+        if btn is not None:
+            approved = await self._guard.allow(
+                kind="кнопка в чат", context=last.text, proposed=btn
             )
-            if _NO_REPLY in reply.upper() or not reply.strip():
-                logger.info("Чат {}: вопроса нет — не отвечаю ({})", chat_id, last.text[:50])
+            if not approved:
+                return False
+            try:
+                await self._adapter.click_quick_reply(btn)
+            except Exception:  # noqa: BLE001 — кнопку не нажали: не зацикливаемся на ней
+                logger.warning("Чат {}: не нажал кнопку '{}' среди {} — пропускаю", chat_id, btn, quick)
                 self._store.mark_message(last.id)
                 return False
+            logger.info("✅ Ответил кнопкой в чате: {}", btn)
+            return True
+
+        if can_text:
             approved = await self._guard.allow(
                 kind="ответ в чат", context=last.text, proposed=reply
             )
@@ -101,45 +143,45 @@ class DialogResponder:
             logger.info("✅ Ответил в чате на: {}", last.text[:60])
             return True
 
-        # Поля ввода нет — только тогда пробуем кнопки-ОТВЕТЫ (не вопросы, без «?»).
-        quick = await self._adapter.chat_quick_replies()
-        answers = [q for q in quick if q and not q.strip().endswith("?")]
-        if answers:
-            return await self._reply_with_button(chat_id, messages, last, answers)
-        logger.info("Чат {}: нет поля ввода и кнопок-ответов — пропускаю", chat_id)
+        logger.info("Чат {}: ответ не совпал с кнопкой, а поля ввода нет — пропускаю", chat_id)
         self._store.mark_message(last.id)
         return False
 
-    async def _reply_with_button(
-        self, chat_id: str, messages: list[ChatMessage], last: ChatMessage,
-        quick: list[str],
-    ) -> bool:
-        """Выбрать один из вариантов-кнопок через LLM и нажать его."""
+    def _button_for_answer(
+        self, reply: str, question: str, quick: list[str], allow_text: bool
+    ) -> str | None:
+        """Кнопка, выражающая РОВНО ответ `reply`. None → отвечать текстом. Если поля ввода
+        нет (allow_text=False), работодатель ЖДЁТ кнопку — выбираем наиболее близкую."""
+        tail = (
+            "Если НИ ОДНА кнопка не выражает мой ответ — ответь РОВНО: ТЕКСТ."
+            if allow_text else
+            "Поля ввода нет — работодатель ждёт кнопку: выбери НАИБОЛЕЕ близкую по смыслу."
+        )
         choice = self._brain.complete(
             system=self._prompts.chat_system,
             user=(
-                "Переписка с работодателем (снизу — новее):\n"
-                + self._transcript(messages)
-                + "\n\nРаботодатель ждёт ответа кнопкой. Варианты: "
-                + " | ".join(quick)
-                + "\nВыбери ОДИН вариант и ответь РОВНО его текстом, без пояснений."
+                f"Вопрос работодателя: «{question}»\n"
+                f"Мой ответ по существу: «{reply}»\n\n"
+                f"Кнопки-варианты: {' | '.join(quick)}\n"
+                f"Если ОДНА кнопка выражает РОВНО мой ответ — верни её текст ДОСЛОВНО и "
+                f"ничего больше. {tail}"
             ),
         )
-        approved = await self._guard.allow(
-            kind="кнопка в чат", context=last.text, proposed=choice
-        )
-        if not approved:
-            return False
-        try:
-            await self._adapter.click_quick_reply(choice)
-        except Exception:  # noqa: BLE001 — кнопку не сматчили: не зацикливаемся на ней
-            logger.warning(
-                "Чат {}: не нажал кнопку '{}' среди {} — пропускаю", chat_id, choice, quick
-            )
-            self._store.mark_message(last.id)
-            return False
-        logger.info("✅ Ответил кнопкой в чате: {}", choice)
-        return True
+        if allow_text and "ТЕКСТ" in choice.upper():
+            return None
+        return self._match_button(choice, quick)
+
+    @staticmethod
+    def _match_button(choice: str, quick: list[str]) -> str | None:
+        """Кнопка, если выбор LLM ДОСЛОВНО совпал с вариантом (без пунктуации/регистра)."""
+        norm = lambda s: re.sub(r"[\s.,;:!?]+", " ", (s or "").lower()).strip()  # noqa: E731
+        c = norm(choice)
+        if not c:
+            return None
+        for q in quick:
+            if norm(q) == c:
+                return q
+        return None
 
     async def _wait_employer_message(
         self, chat_id: str, seen_ids: set[str]

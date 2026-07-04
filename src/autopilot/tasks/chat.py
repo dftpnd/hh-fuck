@@ -92,14 +92,32 @@ class ChatResponder:
         chat_id = entry.id
         messages = await self._adapter.read_chat(chat_id)
         if not messages:
+            logger.debug("Чат {}: read_chat вернул пусто → idle", chat_id)
             return "idle"
+        # ОТКАЗ по статусу ячейки (красная метка «Отказ»/«Rejection») — выходим сразу,
+        # не разбирая текст: ловит и англоязычные отказы. Терминально, раньше формы/ответов.
+        if entry.rejected or chat_rules.status_is_rejection(entry.status):
+            try:
+                await self._adapter.leave_chat()
+                logger.info("🚪 Отказ (статус ячейки) — вышел из чата: {}", entry.employer or chat_id)
+                return "left"
+            except Exception:  # noqa: BLE001
+                logger.exception("Не удалось выйти из отказного чата {}", chat_id)
+                return _RETRY
         # ФОРМА — приоритетно и независимо от статуса/автора: даже в чатах «Собеседование»
         # или от живого рекрутёра могут прислать гугл-форму.
         form_url = chat_rules.find_form_url(messages)
         if form_url:
             return await self._forms.handle(chat_id, form_url)
         last = messages[-1]
+        # Диагностика немых idle-веток (в файловый лог): по одному прогону видно, ПОЧЕМУ
+        # чат с висящим вопросом бота не получил ответа (какой DOM-флаг решил исход).
+        logger.debug(
+            "Чат {}: последнее сообщение author={} recent={} name={!r} text={!r}",
+            chat_id, last.author, last.recent, last.author_name, (last.text or "")[:60],
+        )
         if last.author == "me":
+            logger.debug("Чат {}: последнее — наше → idle (ждём хода работодателя)", chat_id)
             return "idle"  # ждём хода работодателя
         if chat_rules.is_interview(entry.status):
             logger.info("Чат {}: назначено собеседование — не отвечаю", entry.employer or chat_id)
@@ -116,9 +134,13 @@ class ChatResponder:
             self._store.mark_message(last.id)
             return "final"
         if self._store.message_seen(last.id):
+            logger.debug("Чат {}: сообщение {} уже обработано → idle", chat_id, last.id)
             return "idle"  # уже обработано
-        if not last.recent:
-            return "idle"
+        # ВАЖНО: свежесть проверяем ТОЛЬКО на уровне списка (within_2days по времени
+        # ячейки — оно всегда отрисовано). Раньше здесь стоял гейт `if not last.recent`,
+        # но per-message recent берётся из дата-разделителя чата, который дорисовывается
+        # ПОЗЖЕ пузырей: read_chat часто читал тред без разделителя → recent=False у всех
+        # → живой вопрос уходил в idle и НАВСЕГДА застревал в кэше отпечатков. Гейт убран.
         # Отвечаем ТОЛЬКО ботам-«ИИ-помощникам»; живого рекрутёра ведёт пользователь сам.
         if chat_rules.is_human_sender(last.author_name):
             logger.info(

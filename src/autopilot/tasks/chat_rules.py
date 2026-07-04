@@ -74,6 +74,17 @@ def reject_keyword_hit(text: str) -> bool:
     return any(mk in low for mk in _REJECT_MARKERS)
 
 
+# Метки ячейки-статуса, означающие отказ (в т.ч. англоязычный UI hh).
+_REJECT_STATUS_MARKERS = ("отказ", "rejection", "rejected", "declined")
+
+
+def status_is_rejection(status: str) -> bool:
+    """Статус ячейки списка помечен отказом («Отказ»/«Rejection»/«Declined») — надёжнее
+    разбора текста: ловит и англоязычные отказы, которые keyword-гейт по тексту пропустит."""
+    s = (status or "").strip().lower()
+    return any(mk in s for mk in _REJECT_STATUS_MARKERS)
+
+
 def find_form_url(messages: list[ChatMessage]) -> str | None:
     """Последняя ссылка на Google-форму в сообщениях работодателя (не наших)."""
     found = None
