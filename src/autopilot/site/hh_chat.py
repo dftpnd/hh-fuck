@@ -1,7 +1,8 @@
 """Чат-операции hh (SRP: диалоги на https://hh.ru/chat).
 
-Владеет отдельным ОКНОМ браузера под чат (эмуляция человека). Использует главную
-страницу (окно поиска) только для доступа к browser-контексту/CDP.
+Работает в ЕДИНСТВЕННОМ окне браузера. Фазы (чат / отклики) запускаются по отдельности
+вручную (кнопками виджета), поэтому чат и отклики никогда не идут одновременно и делят
+одно окно — отдельное окно под чат больше не нужно.
 """
 from __future__ import annotations
 
@@ -14,26 +15,22 @@ from playwright.async_api import Page, TimeoutError as PWTimeout
 from ..config import SiteConfig
 from .base import ChatEntry, ChatMessage, ResponseNeedsQuestions
 from .gform import fill_google_form
-from .hh_selectors import Sel, age_days, match_option
+from .hh_selectors import Sel, age_days
 
 # Чтение сообщений открытого диалога (вызывается дважды — «осадка», см. read_chat).
+# Свежесть НЕ определяем: она проверяется на уровне списка (within_2days по времени ячейки).
 _READ_MSGS_JS = r"""()=>{
   const conts=document.querySelectorAll("[data-qa^='chatik-chat-message-']:not([data-qa$='-text'])");
-  let curDate='';
   const out=[];
   conts.forEach(c=>{
-    const d=c.querySelector("[class*='chat-date']");
-    if(d){const dt=(d.innerText||'').trim(); if(dt) curDate=dt;}
     const m=(c.getAttribute('data-qa')||'').match(/chatik-chat-message-(\d+)/);
     const t=c.querySelector("[data-qa='chat-bubble-text']")||c.querySelector("[data-qa$='-text']");
     // «Наше» = message_my / chat-bubble_outgoing / правый хвост (ПОТОМКИ →
     // querySelector, не closest). Аватар как признак НЕ используем — он есть и у входящих.
     const mine=!!c.querySelector("[class*='message_my'],[class*='chat-bubble_outgoing'],[class*='with-right-tail']");
-    const cd=curDate.toLowerCase();
     let nm=((c.querySelector("[class*='chat-bubble-author-name']")||{}).innerText||'').trim();
     if(!nm){const av=c.querySelector("[class*='magritte-avatar'][aria-label]"); if(av) nm=(av.getAttribute('aria-label')||'').trim();}
-    out.push({id:m?m[1]:'', text:(t&&t.innerText||'').trim(), mine, name:nm,
-              today: cd==='сегодня', recent: cd==='сегодня'||cd==='вчера'});
+    out.push({id:m?m[1]:'', text:(t&&t.innerText||'').trim(), mine, name:nm});
   });
   return out.filter(x=>x.id && x.text);
 }"""
@@ -41,43 +38,13 @@ _READ_MSGS_JS = r"""()=>{
 
 class HhChatOps:
     def __init__(self, main_page: Page, cfg: SiteConfig) -> None:
-        self._main = main_page  # окно поиска — для контекста/CDP
+        self._main = main_page  # единственное окно браузера (общее с откликами)
         self._cfg = cfg
-        self._chat_page: Page | None = None  # отдельное окно под чат
 
     async def _chat(self) -> Page:
-        """Отдельное ОКНО браузера под чат (не вкладка): window.open в этом Chromium
-        открывается вкладкой, поэтому создаём окно через CDP и разводим по экрану."""
-        if self._chat_page is not None and not self._chat_page.is_closed():
-            return self._chat_page
-        ctx = self._main.context
-        try:
-            cdp = await ctx.new_cdp_session(self._main)
-            async with ctx.expect_page(timeout=10000) as info:
-                await cdp.send(
-                    "Target.createTarget", {"url": "about:blank", "newWindow": True}
-                )
-            self._chat_page = await info.value
-            await self._position_chat_window()
-        except Exception:  # noqa: BLE001 — откат на вкладку, если окно не создалось
-            logger.warning("hh: отдельное окно чата не создалось — использую вкладку")
-            self._chat_page = await ctx.new_page()
-        return self._chat_page
-
-    async def _position_chat_window(self) -> None:
-        """Сдвигаем окно чата вправо, чтобы не перекрывало окно поиска."""
-        try:
-            cdp = await self._main.context.new_cdp_session(self._chat_page)
-            win = await cdp.send("Browser.getWindowForTarget")
-            await cdp.send(
-                "Browser.setWindowBounds",
-                {
-                    "windowId": win["windowId"],
-                    "bounds": {"left": 1300, "top": 0, "width": 1280, "height": 980},
-                },
-            )
-        except Exception:  # noqa: BLE001 — позиционирование не критично
-            pass
+        """Чат работает в том же единственном окне браузера (фаза чата запускается
+        отдельно от откликов, поэтому окно не с кем делить)."""
+        return self._main
 
     async def open_chat(self) -> None:
         page = await self._chat()
@@ -185,35 +152,10 @@ class HhChatOps:
                 id=x["id"],
                 author="me" if x["mine"] else "employer",
                 text=x["text"],
-                today=x["today"],
-                recent=x["recent"],
                 author_name=x["name"],
             )
             for x in raw
         ]
-
-    async def chat_quick_replies(self) -> list[str]:
-        page = await self._chat()
-        btns = page.locator(Sel.chat_quick_button)
-        n = await btns.count()
-        out: list[str] = []
-        for i in range(n):
-            t = (await btns.nth(i).inner_text()).strip()
-            if t:
-                out.append(t)
-        return out
-
-    async def click_quick_reply(self, label: str) -> None:
-        page = await self._chat()
-        btns = page.locator(Sel.chat_quick_button)
-        n = await btns.count()
-        texts = [(await btns.nth(i).inner_text()).strip() for i in range(n)]
-        idx = match_option(label, texts)
-        if idx < 0:
-            raise ResponseNeedsQuestions(f"чат: быстрый ответ '{label}' не найден среди {texts}")
-        await page.bring_to_front()
-        await btns.nth(idx).click()
-        logger.info("hh: быстрый ответ в чат -> {}", texts[idx])
 
     async def can_send_text(self) -> bool:
         """Есть ли в открытом диалоге доступное поле ввода (видимо и не disabled)."""

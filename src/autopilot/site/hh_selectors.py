@@ -38,7 +38,6 @@ class Sel:
     chat_cell = "[data-qa^='chatik-open-chat-']"
     chat_input = "textarea[data-qa='chatik-new-message-text']"
     chat_send = "[data-qa='chatik-do-send-message']"
-    chat_quick_button = "[class*='buttons-wrapper'] button"
     chat_menu_button = "[data-qa='chatik-chat-menu'], [data-qa*='kebab'], [data-qa*='menu-button']"
     chat_leave_item = "[data-qa='chatik-chat-menu-leave'], [data-qa*='leave']"
 

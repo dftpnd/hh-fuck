@@ -2,8 +2,8 @@
 наборами операций: чат (HhChatOps) и вакансии (HhListingsOps).
 
 Реализует протокол SiteAdapter, делегируя вызовы соответствующему сотруднику. Оба
-работают в одном browser-контексте: окно поиска (главная страница) — для вакансий,
-отдельное окно — для чата. Селекторы hh (data-qa) и хелперы — в hh_selectors.
+работают в одном окне браузера: фазы чата и откликов запускаются по отдельности
+(вручную), поэтому окно не делится. Селекторы hh (data-qa) и хелперы — в hh_selectors.
 """
 from __future__ import annotations
 
@@ -34,12 +34,6 @@ class HhAdapter:
 
     async def read_chat(self, chat_id: str) -> list[ChatMessage]:
         return await self._chat.read_chat(chat_id)
-
-    async def chat_quick_replies(self) -> list[str]:
-        return await self._chat.chat_quick_replies()
-
-    async def click_quick_reply(self, label: str) -> None:
-        await self._chat.click_quick_reply(label)
 
     async def can_send_text(self) -> bool:
         return await self._chat.can_send_text()

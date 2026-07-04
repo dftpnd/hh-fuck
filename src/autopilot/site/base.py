@@ -21,10 +21,8 @@ class AlreadyApplied(Exception):
 @dataclass(slots=True)
 class ChatMessage:
     id: str
-    author: str
+    author: str  # "me" — наше сообщение, иначе "employer"
     text: str
-    today: bool = True  # получено сегодня (по разделителю дат в переписке)
-    recent: bool = True  # получено за последние 2 дня (сегодня/вчера)
     author_name: str = ""  # имя автора-рекрутёра (у сообщений бота пусто/«ИИ-помощник»)
 
 
@@ -58,10 +56,6 @@ class SiteAdapter(Protocol):
     async def chat_ids(self) -> list[str]: ...
     # Открыть диалог и вернуть его сообщения (author == "me" — наши).
     async def read_chat(self, chat_id: str) -> list[ChatMessage]: ...
-    # Кнопки быстрого ответа (Да/Нет/…) в открытом диалоге, если есть.
-    async def chat_quick_replies(self) -> list[str]: ...
-    # Кликнуть кнопку быстрого ответа с данным текстом.
-    async def click_quick_reply(self, label: str) -> None: ...
     # Доступно ли в СЕЙЧАС открытом диалоге поле ввода (видимо и не disabled).
     # На закрытых/отказных диалогах hh поле блокирует — тогда False.
     async def can_send_text(self) -> bool: ...
