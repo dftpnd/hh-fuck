@@ -16,7 +16,42 @@ from typing import Callable
 from loguru import logger
 
 _SUBMIT_TEXTS = ("отправить", "submit")
+# Навигация по секциям многостраничной формы (кнопка «Далее»/«Продолжить»/«Next»).
+_NEXT_TEXTS = ("далее", "продолжить", "next", "continue")
+_MAX_PAGES = 20  # предохранитель от бесконечного цикла по секциям
 _DONE_RE = "ваш ответ записан|ответ записан|your response has been recorded"
+
+
+async def _button_by_text(page, texts: tuple[str, ...]):
+    """True, если на странице есть кликабельная кнопка с одним из текстов (точное совпадение)."""
+    return await page.evaluate(
+        """(texts)=>{
+          const els=[...document.querySelectorAll("[role=button], button, span")];
+          return els.some(x=>texts.some(t=>((x.innerText||'').trim().toLowerCase())===t));
+        }""",
+        list(texts),
+    )
+
+
+async def _click_by_text(page, texts: tuple[str, ...]) -> bool:
+    """Кликнуть первую кнопку с одним из текстов. False — если не нашли."""
+    return await page.evaluate(
+        """(texts)=>{
+          const els=[...document.querySelectorAll("[role=button], button, span")];
+          const b=els.find(x=>texts.some(t=>((x.innerText||'').trim().toLowerCase())===t));
+          if(b){b.click();return true;} return false;
+        }""",
+        list(texts),
+    )
+
+
+async def _page_signature(page) -> str:
+    """Отпечаток текущей секции (заголовки вопросов) — чтобы понять, сменилась ли страница
+    после «Далее» (если required-поле не заполнено, Google Forms остаётся на месте)."""
+    return await page.evaluate(
+        """()=>[...document.querySelectorAll("[role=listitem] [role=heading]")]
+             .map(h=>(h.innerText||'').trim()).join('|')"""
+    )
 
 
 def _match(choice: str, options: list[str]) -> int:
@@ -90,6 +125,75 @@ async def _upload_cv(page, item, cv_path) -> bool:
     return False
 
 
+async def _fill_page(page, answer, cv_path) -> tuple[int, int, int]:
+    """Заполнить вопросы ТЕКУЩЕЙ секции формы. Возвращает (заполнено, полей-файлов, всего)."""
+    items = await page.query_selector_all("[role=listitem]")
+    filled = 0
+    file_uploads = 0
+    for it in items:
+        head = await it.query_selector("[role=heading]")
+        if not head:
+            continue
+        q = (await head.inner_text()).strip()
+        if not q:
+            continue
+
+        radios = await it.query_selector_all("[role=radio]")
+        checks = await it.query_selector_all("[role=checkbox]")
+        listbox = await it.query_selector("[role=listbox]")
+        text_input = await it.query_selector(
+            "input[type=text], input[type=email], input[type=tel], textarea"
+        )
+        # Загрузка файла: нет обычных полей, но есть кнопка «Добавить файл»/«Add file».
+        is_file = not (text_input or radios or checks or listbox) and bool(
+            await it.query_selector("[role=button]")
+        )
+        if is_file:
+            if cv_path and cv_path.exists() and await _upload_cv(page, it, cv_path):
+                filled += 1
+                logger.info("gform: загрузил CV в поле: {}", q[:50])
+            else:
+                file_uploads += 1
+                logger.info("gform: поле файла без CV — пропуск: {}", q[:50])
+            continue
+
+        try:
+            if radios:
+                opts = [await r.get_attribute("aria-label") for r in radios]
+                opts = [o for o in opts if o]
+                idx = _match(answer(q, opts, "choice"), opts)
+                if idx >= 0:
+                    await radios[idx].click()
+                    filled += 1
+            elif listbox:
+                await listbox.click()
+                await page.wait_for_timeout(500)
+                optels = await page.query_selector_all("[role=option]")
+                opts = [(await o.inner_text()).strip() for o in optels]
+                keep = [(o, e) for o, e in zip(opts, optels) if o and "выбер" not in o.lower()]
+                idx = _match(answer(q, [o for o, _ in keep], "choice"), [o for o, _ in keep])
+                if idx >= 0:
+                    await keep[idx][1].click()
+                    filled += 1
+                else:
+                    await page.keyboard.press("Escape")
+            elif checks:
+                opts = [await c.get_attribute("aria-label") for c in checks]
+                opts = [o for o in opts if o]
+                idx = _match(answer(q, opts, "choice"), opts)
+                if idx >= 0:
+                    await checks[idx].click()
+                    filled += 1
+            elif text_input:
+                val = (answer(q, [], "text") or "").strip()
+                if val:
+                    await text_input.fill(val)
+                    filled += 1
+        except Exception:  # noqa: BLE001 — один вопрос не должен ронять всю форму
+            logger.exception("gform: не смог заполнить вопрос: {}", q[:60])
+    return filled, file_uploads, len(items)
+
+
 async def fill_google_form(
     context, url: str, answer: Callable[[str, list[str], str], str], submit: bool,
     cv_path=None,
@@ -110,72 +214,33 @@ async def fill_google_form(
             logger.warning("gform: форма требует входа в Google — {}", url)
             return {"status": "login_required", "filled": 0}
 
-        items = await page.query_selector_all("[role=listitem]")
-        filled = 0
-        file_uploads = 0
-        for it in items:
-            head = await it.query_selector("[role=heading]")
-            if not head:
+        # Многостраничная форма: заполняем секцию → «Далее» → … → последняя секция.
+        total_filled = 0
+        total_files = 0
+        for pageno in range(1, _MAX_PAGES + 1):
+            sig = await _page_signature(page)
+            filled, files, n_items = await _fill_page(page, answer, cv_path)
+            total_filled += filled
+            total_files += files
+            logger.info("gform: секция {}: заполнено {} из {}", pageno, filled, n_items)
+            has_next = await _button_by_text(page, _NEXT_TEXTS)
+            has_submit = await _button_by_text(page, _SUBMIT_TEXTS)
+            if has_next and not has_submit:  # промежуточная секция — идём «Далее»
+                if not await _click_by_text(page, _NEXT_TEXTS):
+                    break
+                await page.wait_for_timeout(1500)
+                if await _page_signature(page) == sig:
+                    logger.warning(
+                        "gform: «Далее» не сменил секцию (вероятно, обязательное поле не "
+                        "заполнено) — останавливаюсь на {}", url,
+                    )
+                    break
                 continue
-            q = (await head.inner_text()).strip()
-            if not q:
-                continue
+            break  # видна «Отправить» либо навигации нет — заполнение окончено
 
-            radios = await it.query_selector_all("[role=radio]")
-            checks = await it.query_selector_all("[role=checkbox]")
-            listbox = await it.query_selector("[role=listbox]")
-            text_input = await it.query_selector(
-                "input[type=text], input[type=email], input[type=tel], textarea"
-            )
-            # Загрузка файла: нет обычных полей, но есть кнопка «Добавить файл»/«Add file».
-            is_file = not (text_input or radios or checks or listbox) and bool(
-                await it.query_selector("[role=button]")
-            )
-            if is_file:
-                if cv_path and cv_path.exists() and await _upload_cv(page, it, cv_path):
-                    filled += 1
-                    logger.info("gform: загрузил CV в поле: {}", q[:50])
-                else:
-                    file_uploads += 1
-                    logger.info("gform: поле файла без CV — пропуск: {}", q[:50])
-                continue
-
-            try:
-                if radios:
-                    opts = [await r.get_attribute("aria-label") for r in radios]
-                    opts = [o for o in opts if o]
-                    idx = _match(answer(q, opts, "choice"), opts)
-                    if idx >= 0:
-                        await radios[idx].click()
-                        filled += 1
-                elif listbox:
-                    await listbox.click()
-                    await page.wait_for_timeout(500)
-                    optels = await page.query_selector_all("[role=option]")
-                    opts = [(await o.inner_text()).strip() for o in optels]
-                    keep = [(o, e) for o, e in zip(opts, optels) if o and "выбер" not in o.lower()]
-                    idx = _match(answer(q, [o for o, _ in keep], "choice"), [o for o, _ in keep])
-                    if idx >= 0:
-                        await keep[idx][1].click()
-                        filled += 1
-                    else:
-                        await page.keyboard.press("Escape")
-                elif checks:
-                    opts = [await c.get_attribute("aria-label") for c in checks]
-                    opts = [o for o in opts if o]
-                    idx = _match(answer(q, opts, "choice"), opts)
-                    if idx >= 0:
-                        await checks[idx].click()
-                        filled += 1
-                elif text_input:
-                    val = (answer(q, [], "text") or "").strip()
-                    if val:
-                        await text_input.fill(val)
-                        filled += 1
-            except Exception:  # noqa: BLE001 — один вопрос не должен ронять всю форму
-                logger.exception("gform: не смог заполнить вопрос: {}", q[:60])
-
-        logger.info("gform: заполнено полей {} из {}", filled, len(items))
+        logger.info("gform: всего заполнено полей {}", total_filled)
+        filled = total_filled
+        file_uploads = total_files
         if filled == 0 and not file_uploads:
             return {"status": "no_fields", "filled": 0}
         # Есть загрузка файла (обычно CV, обязательное) — авто-отправить нельзя:
@@ -190,14 +255,7 @@ async def fill_google_form(
             logger.info("gform: отправка ОТКЛЮЧЕНА — форма заполнена, submit не нажат")
             return {"status": "filled", "filled": filled}
 
-        clicked = await page.evaluate(
-            """(texts)=>{
-              const els=[...document.querySelectorAll("[role=button], button, span")];
-              const b=els.find(x=>texts.some(t=>((x.innerText||'').trim().toLowerCase())===t));
-              if(b){b.click();return true;} return false;
-            }""",
-            list(_SUBMIT_TEXTS),
-        )
+        clicked = await _click_by_text(page, _SUBMIT_TEXTS)
         if not clicked:
             logger.warning("gform: не нашёл кнопку «Отправить»")
             return {"status": "submit_unconfirmed", "filled": filled}
