@@ -53,6 +53,8 @@ class FormHandler:
             logger.info(
                 "📝 Форма в чате {}: {} (полей {})", chat_id, status, (res or {}).get("filled", 0)
             )
+            if status == "submitted":  # реально отправлена — отписываемся в чат
+                await self._notify_filled(chat_id)
             return "form_done"
         if status in ("needs_file", "submit_unconfirmed"):
             self._store.mark_message(key)  # заполнили, но доделать вручную
@@ -69,6 +71,20 @@ class FormHandler:
         else:
             logger.warning("Форма {} в чате {}: {}", form_url, chat_id, status)
         return "retry"  # временный сбой — переоткроем в следующий проход
+
+    async def _notify_filled(self, chat_id: str) -> None:
+        """После реальной отправки формы — короткое сообщение работодателю в чат.
+        Чат уже открыт (его читали перед обработкой формы); форма заполнялась в отдельной
+        вкладке, поэтому окно чата на месте. Сбой уведомления не должен ломать статус."""
+        msg = "Здравствуйте! Заполнил форму, спасибо."
+        try:
+            if await self._adapter.can_send_text():
+                await self._adapter.send_chat_reply(msg)
+                logger.info("📝 Чат {}: отписал в чат, что форма заполнена", chat_id)
+            else:
+                logger.info("Чат {}: нет поля ввода — не смог отписать про форму", chat_id)
+        except Exception:  # noqa: BLE001 — уведомление не критично
+            logger.exception("Не удалось отписать в чат {} про заполненную форму", chat_id)
 
     def _answer(self, question: str, options: list[str], kind: str) -> str:
         """Значение ОДНОГО поля анкеты от лица кандидата (LLM+факты). kind: 'text'|'choice'."""
