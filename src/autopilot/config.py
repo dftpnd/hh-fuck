@@ -66,6 +66,7 @@ class Settings(BaseSettings):
     # Пустой токен → уведомления выключены. Адресат (chat_id) — per-profile в YAML.
     telegram_bot_token: str = ""
 
+
 class Selectors(BaseModel):
     chat_thread: str
     chat_message: str
