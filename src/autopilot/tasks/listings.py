@@ -19,6 +19,7 @@ from ..reviewer import LetterReviewer
 from ..site.base import (
     AlreadyApplied,
     DailyLimitReached,
+    LikelyRejection,
     Listing,
     ResponseNeedsQuestions,
     SiteAdapter,
@@ -133,6 +134,11 @@ class ListingHunter:
                 self._store.record_application(
                     self._profile, listing.id, listing.title, listing.url, "questions", None
                 )
+            except LikelyRejection:
+                logger.info("⚠️ hh прогнозирует отказ — пропускаю: {}", listing.title)
+                self._store.record_application(
+                    self._profile, listing.id, listing.title, listing.url, "skipped", None
+                )
             except Exception:  # noqa: BLE001 — одна вакансия не должна ронять проход
                 logger.exception("Ошибка на вакансии '{}' — помечаю failed", listing.title)
                 self._store.record_application(
@@ -229,6 +235,11 @@ class ListingHunter:
                 )
                 self._store.record_application(
                     self._profile, vid, title, url, "questions", None
+                )
+            except LikelyRejection:
+                logger.info("⚠️ hh прогнозирует отказ — пропускаю: {}", title)
+                self._store.record_application(
+                    self._profile, vid, title, url, "skipped", None
                 )
             except PlaywrightError as e:
                 # Браузер/страница закрыты (остановка процесса) — НЕ вина вакансии:

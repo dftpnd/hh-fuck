@@ -23,6 +23,11 @@ class DailyLimitReached(Exception):
     проход, вакансию оставить в очереди (не failed): станет доступна после сброса лимита."""
 
 
+class LikelyRejection(Exception):
+    """hh сам прогнозирует отказ на странице отклика («Скорее всего, будет отказ») —
+    не отправляем отклик, вакансию помечаем skipped (терминально, в лимит не идёт)."""
+
+
 @dataclass(slots=True)
 class ChatMessage:
     id: str

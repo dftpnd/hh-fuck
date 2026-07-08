@@ -12,7 +12,13 @@ from loguru import logger
 from playwright.async_api import Page, TimeoutError as PWTimeout
 
 from ..config import SiteConfig
-from .base import AlreadyApplied, DailyLimitReached, Listing, ResponseNeedsQuestions
+from .base import (
+    AlreadyApplied,
+    DailyLimitReached,
+    LikelyRejection,
+    Listing,
+    ResponseNeedsQuestions,
+)
 from .hh_selectors import Sel, match_option, vacancy_id
 
 
@@ -146,6 +152,11 @@ class HhListingsOps:
             logger.info("hh: на '{}' уже был отклик — пропускаю", listing.title)
             raise AlreadyApplied(listing.title)
 
+        # hh сам прогнозирует отказ («Скорее всего, будет отказ») — не тратим отклик.
+        if await self._likely_rejection():
+            logger.info("hh: hh прогнозирует отказ на '{}' — пропускаю", listing.title)
+            raise LikelyRejection(listing.title)
+
         # Возможная модалка «другой регион/резюме» — подтверждаем.
         await self._click_if_present(Sel.relocation_confirm, timeout=2000)
         # Раскрываем поле сопроводительного («Добавить»).
@@ -182,6 +193,16 @@ class HhListingsOps:
             return await self._page.evaluate(
                 r"()=>/вы откликнулись|уже отклик|отклик отправлен|отклик уже отправлен/i"
                 r".test(document.body.innerText||'')"
+            )
+        except Exception:  # noqa: BLE001
+            return False
+
+    async def _likely_rejection(self) -> bool:
+        """hh показал на странице отклика прогноз отказа («Скорее всего, будет отказ»)
+        — по любой причине (уровень языка, опыт и т.п.). Тогда отклик не отправляем."""
+        try:
+            return await self._page.evaluate(
+                r"()=>/скорее всего.{0,20}отказ/i.test(document.body.innerText||'')"
             )
         except Exception:  # noqa: BLE001
             return False
