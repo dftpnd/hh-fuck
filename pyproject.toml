@@ -12,6 +12,7 @@ dependencies = [
     "loguru>=0.7",
     "apscheduler>=3.10",
     "tenacity>=8.3",
+    "sentence-transformers>=5.6.0",
 ]
 
 [project.scripts]

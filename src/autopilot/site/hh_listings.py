@@ -12,7 +12,7 @@ from loguru import logger
 from playwright.async_api import Page, TimeoutError as PWTimeout
 
 from ..config import SiteConfig
-from .base import AlreadyApplied, Listing, ResponseNeedsQuestions
+from .base import AlreadyApplied, DailyLimitReached, Listing, ResponseNeedsQuestions
 from .hh_selectors import Sel, match_option, vacancy_id
 
 
@@ -26,17 +26,30 @@ class HhListingsOps:
 
     async def read_listings(self) -> list[Listing]:
         """Собирает вакансии по ВСЕМ настроенным поискам (разные роли), дедуп по id."""
-        urls = self._cfg.listings_urls or [self._cfg.listings_url]
+        groups = self._cfg.groups()
         result: list[Listing] = []
         seen: set[str] = set()
-        for url in urls:
-            await self._read_search(url, result, seen)
-        logger.debug("hh: собрано вакансий: {} (поисков: {})", len(result), len(urls))
+        for g in groups:
+            await self._read_search(g.url, result, seen, self._cfg.max_pages)
+        logger.debug("hh: собрано вакансий: {} (поисков: {})", len(result), len(groups))
         return result
 
-    async def _read_search(self, base_url: str, result: list[Listing], seen: set[str]) -> None:
-        """Пройти пагинацию одного поиска (hh отдаёт ~20/стр.), добавляя новые в result."""
-        for p in range(max(1, self._cfg.max_pages)):
+    async def read_search(self, url: str) -> list[Listing]:
+        """Вакансии ОДНОГО поиска (группы) — для скана: идём до конца выдачи
+        (потолок scan_max_pages), дедуп внутри поиска."""
+        result: list[Listing] = []
+        seen: set[str] = set()
+        await self._read_search(url, result, seen, self._cfg.scan_max_pages)
+        return result
+
+    async def _read_search(
+        self, base_url: str, result: list[Listing], seen: set[str], max_pages: int
+    ) -> None:
+        """Пройти пагинацию одного поиска (hh отдаёт ~20/стр.), добавляя новые в result.
+
+        Останавливается на пустой странице или странице без новых (конец выдачи), но
+        не позже max_pages — предохранитель."""
+        for p in range(max(1, max_pages)):
             await self._page.goto(self._page_url(base_url, p), wait_until="domcontentloaded")
             # Ждём, пока SERP дорисует карточки (hh подгружает их JS после
             # domcontentloaded), иначе locator().all() вернёт пусто и проход оборвётся.
@@ -59,7 +72,7 @@ class HhListingsOps:
                 new_on_page += 1
             if new_on_page == 0:
                 return  # только дубли — дальше смысла нет
-            await self._page.wait_for_timeout(random.randint(800, 2200))  # пауза перелистывания
+            await self._page.wait_for_timeout(random.randint(200, 600))  # пауза перелистывания
 
     def _page_url(self, base_url: str, page_index: int) -> str:
         sep = "&" if "?" in base_url else "?"
@@ -89,7 +102,10 @@ class HhListingsOps:
         return " · ".join(dict.fromkeys(parts))  # dedupe, сохраняя порядок
 
     async def read_listing_details(self, listing: Listing) -> str:
-        """Открывает вакансию в НОВОЙ вкладке, читает полное описание, закрывает."""
+        """Открывает вакансию в НОВОЙ вкладке, читает полное описание, закрывает.
+
+        Путь ОТКЛИКА: браузер уже открыт, читаем JD для письма. Обогащение пула
+        (enrich) браузер не использует — там HTTP (см. site.hh_fetch)."""
         if not listing.url:
             return ""
         # Фокусируем окно поиска, чтобы вкладка открылась в нём, а не в окне чата.
@@ -97,7 +113,7 @@ class HhListingsOps:
         page = await self._page.context.new_page()
         try:
             await page.goto(listing.url, wait_until="domcontentloaded", timeout=30000)
-            await page.wait_for_timeout(random.randint(1500, 4500))  # «время на чтение»
+            await page.wait_for_timeout(random.randint(300, 900))  # короткое «время на чтение»
             desc = page.locator(Sel.vacancy_description).first
             if await desc.count() == 0:
                 logger.warning("hh: описание не найдено для '{}'", listing.title)
@@ -117,6 +133,13 @@ class HhListingsOps:
             Sel.response_url.format(vid=vid), wait_until="domcontentloaded"
         )
         await self._page.wait_for_timeout(600)
+
+        # hh исчерпал суточный лимит (200/24ч) — вместо формы страница-заглушка.
+        # Это глобальный стоп, а не проблема вакансии: прекращаем проход, вакансию
+        # НЕ трогаем (останется в очереди до сброса лимита).
+        if await self._daily_limit_reached():
+            logger.warning("hh: суточный лимит откликов исчерпан (200/24ч)")
+            raise DailyLimitReached(listing.title)
 
         # Уже откликались (нет в нашей БД) — hh не покажет форму → мягкий пропуск.
         if await self._already_responded():
@@ -163,6 +186,16 @@ class HhListingsOps:
         except Exception:  # noqa: BLE001
             return False
 
+    async def _daily_limit_reached(self) -> bool:
+        """hh показал заглушку об исчерпании суточного лимита откликов (200/24ч)."""
+        try:
+            return await self._page.evaluate(
+                r"()=>/исчерпали лимит откликов|не более \d+ откликов/i"
+                r".test(document.body.innerText||'')"
+            )
+        except Exception:  # noqa: BLE001
+            return False
+
     async def _fill_questions(
         self, listing: Listing, answer_question: Callable[[str, list[str]], str]
     ) -> None:
@@ -171,6 +204,12 @@ class HhListingsOps:
         if n == 0:
             return
         logger.info("hh: вопросов работодателя на '{}': {}", listing.title, n)
+        # Нерешённые вопросы НЕ рвут отклик сразу: заполняем всё, что можем, а решает
+        # штатный submit-гейт. Если пропущенный вопрос необязателен — hh даст отправить;
+        # если обязателен — кнопка не активируется и respond_to_listing бросит
+        # ResponseNeedsQuestions. Так один странный (часто необязательный) вопрос не
+        # выбрасывает целую подходящую вакансию.
+        unresolved: list[str] = []
         for i in range(n):
             block = blocks.nth(i)
             question = await self._question_text(block)
@@ -183,9 +222,12 @@ class HhListingsOps:
                 chosen = answer_question(question, texts)
                 idx = match_option(chosen, texts)
                 if idx < 0:
-                    raise ResponseNeedsQuestions(
-                        f"{listing.title}: не выбран вариант для «{question[:40]}» (LLM: «{chosen[:40]}»)"
+                    logger.warning(
+                        "hh: [пропуск] не сопоставил вариант для «{}» (LLM: «{}»)",
+                        question[:55], chosen[:40],
                     )
+                    unresolved.append(question[:60])
+                    continue
                 await options.nth(idx).click()
                 logger.info("hh: [выбор] «{}» -> «{}»", question[:55], texts[idx][:60])
                 continue
@@ -198,8 +240,13 @@ class HhListingsOps:
                 logger.info("hh: [текст] «{}» -> «{}»", question[:55], answer[:80])
                 continue
 
-            raise ResponseNeedsQuestions(
-                f"{listing.title}: неизвестный тип вопроса «{question[:40]}»"
+            logger.warning("hh: [пропуск] неизвестный тип вопроса «{}»", question[:55])
+            unresolved.append(question[:60])
+
+        if unresolved:
+            logger.warning(
+                "hh: не ответил на {}/{} вопрос(ов) в '{}': {}",
+                len(unresolved), n, listing.title, "; ".join(unresolved),
             )
 
     async def _question_text(self, block) -> str:

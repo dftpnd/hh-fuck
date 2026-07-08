@@ -3,16 +3,32 @@ from __future__ import annotations
 
 import asyncio
 import random
+from datetime import date
 
+import numpy as np
 from loguru import logger
+from playwright.async_api import Error as PlaywrightError
 
+from .. import embed
 from ..answerer import QuestionAnswerer
-from ..config import ListingsFilter, Prompts
+from ..config import ListingsFilter, Prompts, SearchGroup
+from ..embed import Embedder
 from ..llm import QwenBrain
+from ..pause import PauseGate
 from ..reviewer import LetterReviewer
-from ..site.base import AlreadyApplied, Listing, ResponseNeedsQuestions, SiteAdapter
+from ..site.base import (
+    AlreadyApplied,
+    DailyLimitReached,
+    Listing,
+    ResponseNeedsQuestions,
+    SiteAdapter,
+)
 from ..store import Store
 from .guard import ActionGuard
+
+# Ширина «полки» близких score: вакансии в пределах этого косинуса считаем равными
+# по релевантности, и внутри полки выше ставим более свежие (тай-брейк по дате).
+_TIE_BUCKET = 0.01
 
 
 class ListingHunter:
@@ -26,6 +42,11 @@ class ListingHunter:
         flt: ListingsFilter,
         reviewer: LetterReviewer,
         answerer: QuestionAnswerer,
+        embedder: Embedder,
+        profile: str,
+        profile_text: str,
+        min_similarity: float = 0.0,
+        pause_gate: PauseGate | None = None,
     ) -> None:
         self._adapter = adapter
         self._brain = brain
@@ -35,6 +56,25 @@ class ListingHunter:
         self._flt = flt
         self._reviewer = reviewer
         self._answerer = answerer
+        self._embedder = embedder
+        # Имя профиля (аккаунт) — ключ дедупа/лимита/счётчиков откликов.
+        self._profile = profile
+        # Текст резюме профиля — вектор для подбора релевантных вакансий (кэш ниже).
+        self._profile_text = profile_text or ""
+        self._min_sim = min_similarity
+        self._pvec: np.ndarray | None = None
+        self._pause = pause_gate
+
+    def _profile_vec(self) -> np.ndarray:
+        """Вектор резюме профиля (считаем один раз)."""
+        if self._pvec is None:
+            self._pvec = self._embedder.encode_one(self._profile_text)
+        return self._pvec
+
+    @staticmethod
+    def _vac_text(title: str, body: str) -> str:
+        """Текст вакансии для эмбеддинга: заголовок + описание."""
+        return f"{title}. {body or ''}".strip()
 
     def _keyword_ok(self, listing: Listing) -> bool:
         text = f"{listing.title} {listing.body}".lower()
@@ -52,19 +92,23 @@ class ListingHunter:
         listings = await self._adapter.read_listings()
         logger.info("Вакансий в выдаче: {}", len(listings))
 
-        if self._store.applied_today() >= self._flt.daily_limit:
+        if self._store.applied_today(self._profile) >= self._flt.daily_limit:
             logger.info("Дневной лимит откликов достигнут ({}).", self._flt.daily_limit)
             return 0
 
         handled = 0
         for listing in listings:
+            # Мягкая пауза: если запросили — доработали предыдущую вакансию и встаём
+            # ЗДЕСЬ, перед следующей (ничего не бросив на полушаге).
+            if self._pause is not None:
+                await self._pause.wait_if_paused()
             if handled >= self._flt.max_per_run:
                 logger.info("Лимит откликов за проход ({}) — стоп.", self._flt.max_per_run)
                 break
-            if self._store.applied_today() >= self._flt.daily_limit:
+            if self._store.applied_today(self._profile) >= self._flt.daily_limit:
                 logger.info("Дневной лимит ({}) — стоп.", self._flt.daily_limit)
                 break
-            if self._store.has_application(listing.id):
+            if self._store.has_application(self._profile, listing.id):
                 continue  # уже откликались/обрабатывали
             if not self._keyword_ok(listing):
                 continue  # не подходит по ключевым словам — дешёвый пропуск
@@ -77,41 +121,192 @@ class ListingHunter:
                 # has_application, но НЕ в счётчик applied-today) и не открываем больше.
                 logger.info("↩️ Уже откликались ранее: {}", listing.title)
                 self._store.record_application(
-                    listing.id, listing.title, listing.url, "already", None
+                    self._profile, listing.id, listing.title, listing.url, "already", None
                 )
-            except ResponseNeedsQuestions:
+            except ResponseNeedsQuestions as e:
                 logger.warning(
-                    "❓ ВАКАНСИЯ С ВОПРОСАМИ (пока пропускаю): {}\n   {}",
+                    "❓ ВАКАНСИЯ С ВОПРОСАМИ (пропускаю): {}\n   причина: {}\n   {}",
                     listing.title,
+                    e,
                     listing.url,
                 )
                 self._store.record_application(
-                    listing.id, listing.title, listing.url, "questions", None
+                    self._profile, listing.id, listing.title, listing.url, "questions", None
                 )
             except Exception:  # noqa: BLE001 — одна вакансия не должна ронять проход
                 logger.exception("Ошибка на вакансии '{}' — помечаю failed", listing.title)
                 self._store.record_application(
-                    listing.id, listing.title, listing.url, "failed", None
+                    self._profile, listing.id, listing.title, listing.url, "failed", None
                 )
             await self._pace()
 
-        logger.info("Проход завершён. Обработано: {}. История: {}", handled, self._store.stats())
+        logger.info("Проход завершён. Обработано: {}. История: {}",
+                    handled, self._store.stats(self._profile))
         return handled
 
-    async def _handle_one(self, listing: Listing) -> None:
+    async def scan_group(self, group: SearchGroup) -> int:
+        """Скан одной группы: собрать ВСЮ выдачу и сложить в очередь откликов.
+
+        Кладём всё найденное (без фильтра слов; дедуп только по id внутри очереди),
+        поэтому счётчик группы = размер выдачи, как на hh. Уже отработанные вакансии
+        отсекает не скан, а разбор очереди (apply_from_queue пропускает те, на которые
+        уже откликались). Один проход по всей пагинации, затем процесс завершается —
+        кнопка скана в виджете гаснет. Возвращает число вакансий в выдаче группы.
+        """
+        listings = await self._adapter.read_search(group.url)
+        logger.info("Скан «{}»: в выдаче {}", group.name, len(listings))
+        # Считаем эмбеддинги всей выдачи одним батчем (для подбора под резюме профилей).
+        vecs = self._embedder.encode([self._vac_text(l.title, l.body) for l in listings])
+        for listing, vec in zip(listings, vecs):
+            # Мягкая пауза: встаём на границе вакансий, ничего не бросая на полушаге.
+            if self._pause is not None:
+                await self._pause.wait_if_paused()
+            self._store.enqueue(
+                group.name, listing.id, listing.title, listing.url, listing.body,
+                embed.to_blob(vec),
+            )
+        in_queue = self._store.queue_counts().get(group.name, 0)
+        logger.info("Скан «{}» завершён: в очереди группы {} (из {} в выдаче)",
+                    group.name, in_queue, len(listings))
+        return len(listings)
+
+    async def apply_from_queue(self) -> int:
+        """Один проход откликов: из ОБЩЕГО пула берём вакансии, наиболее подходящие
+        резюме этого профиля (косинус эмбеддингов), и откликаемся лучшими сверху.
+
+        Пул общий на все профили; «уже откликался» — по этому профилю (candidates_for
+        исключает такие). Каждый профиль независимо берёт свой топ, поэтому одна вакансия
+        может достаться нескольким профилям — это допустимо. Порог min_similarity
+        отсекает совсем нерелевантное. Возвращает число обработанных за проход.
+        """
+        if self._store.applied_today(self._profile) >= self._flt.daily_limit:
+            logger.info("Дневной лимит откликов достигнут ({}).", self._flt.daily_limit)
+            return 0
+        ranked = self._rank_candidates()
+        if not ranked:
+            logger.info("Нет подходящих вакансий в пуле — нечего откликать.")
+            return 0
+        logger.info(
+            "К отклику по релевантности: топ {} из {} кандидатов (лучший score={:.3f})",
+            min(len(ranked), self._flt.max_per_run), len(ranked), ranked[0][0],
+        )
+
+        handled = 0
+        for score, vid, _group, title, url, body in ranked:
+            if self._pause is not None:
+                await self._pause.wait_if_paused()
+            if handled >= self._flt.max_per_run:
+                logger.info("Лимит откликов за проход ({}) — стоп.", self._flt.max_per_run)
+                break
+            if self._store.applied_today(self._profile) >= self._flt.daily_limit:
+                logger.info("Дневной лимит ({}) — стоп.", self._flt.daily_limit)
+                break
+            if self._store.has_application(self._profile, vid):
+                continue  # уже откликнулись (в этом проходе/ранее)
+
+            listing = Listing(id=vid, title=title, body=body or "", url=url)
+            handled += 1
+            logger.info("→ score={:.3f}: {}", score, title)
+            try:
+                await self._handle_one(listing)
+            except AlreadyApplied:
+                logger.info("↩️ Уже откликались ранее: {}", title)
+                self._store.record_application(
+                    self._profile, vid, title, url, "already", None
+                )
+            except DailyLimitReached:
+                # Глобальный стоп: суточный лимит hh исчерпан. Вакансию НЕ трогаем —
+                # вернётся в проход после сброса лимита.
+                logger.warning(
+                    "hh: суточный лимит откликов (200/24ч) исчерпан — прекращаю проход. "
+                    "«{}» остаётся в пуле.", title,
+                )
+                break
+            except ResponseNeedsQuestions as e:
+                logger.warning(
+                    "❓ ВАКАНСИЯ С ВОПРОСАМИ (пропускаю): {}\n   причина: {}\n   {}",
+                    title, e, url,
+                )
+                self._store.record_application(
+                    self._profile, vid, title, url, "questions", None
+                )
+            except PlaywrightError as e:
+                # Браузер/страница закрыты (остановка процесса) — НЕ вина вакансии:
+                # не помечаем failed, оставляем в пуле для повтора.
+                if "has been closed" in str(e):
+                    logger.warning(
+                        "Отклик прерван — браузер закрыт (остановка). «{}» остаётся в "
+                        "пуле, прекращаю проход.", title,
+                    )
+                    break
+                logger.exception("Ошибка на вакансии '{}' — помечаю failed", title)
+                self._store.record_application(
+                    self._profile, vid, title, url, "failed", None
+                )
+            except Exception:  # noqa: BLE001 — одна вакансия не должна ронять проход
+                logger.exception("Ошибка на вакансии '{}' — помечаю failed", title)
+                self._store.record_application(
+                    self._profile, vid, title, url, "failed", None
+                )
+            # Паузы между откликами нет: после отправки сразу берём следующую.
+
+        logger.info("Проход откликов завершён. Обработано: {}. История профиля: {}",
+                    handled, self._store.stats(self._profile))
+        return handled
+
+    @staticmethod
+    def _freshness(published: str | None) -> float:
+        """Свежесть для тай-брейка: больше = свежее. Нет/битая дата → 0 (самая старая)."""
+        if not published:
+            return 0.0
+        try:
+            y, m, d = (int(x) for x in published.split("-"))
+            return float(date(y, m, d).toordinal())
+        except (ValueError, TypeError):
+            return 0.0
+
+    def _rank_candidates(self) -> list[tuple]:
+        """Кандидаты пула, отсортированные по косинусу к резюме профиля (убыв.).
+
+        Строки: (score, vacancy_id, group_name, title, url, body). Ниже порога
+        min_similarity отсекаем. Вакансиям без вектора (дозаписаны старым сканом)
+        считаем эмбеддинг на лету и сохраняем в пул. При БЛИЗКИХ score (в пределах
+        одной «полки» _TIE_BUCKET) выше ставим более свежие по дате публикации.
+        """
+        rows = self._store.candidates_for(self._profile)
+        if not rows:
+            return []
+        # Бэкфилл векторов, которых нет (одним батчем).
+        missing = [(r[0], self._vac_text(r[2], r[4])) for r in rows if r[5] is None]
+        computed: dict[str, np.ndarray] = {}
+        if missing:
+            vecs = self._embedder.encode([t for _vid, t in missing])
+            for (vid, _t), v in zip(missing, vecs):
+                self._store.set_embedding(vid, embed.to_blob(v))
+                computed[vid] = v
+        mat = np.array(
+            [computed[r[0]] if r[5] is None else embed.from_blob(r[5]) for r in rows],
+            dtype=np.float32,
+        )
+        scores = embed.cosine_scores(self._profile_vec(), mat)
+        # r[6] — published_at (может быть None у необогащённых). Оставляем контракт из
+        # 6 полей, дату используем только для сортировки.
+        ranked = [
+            (float(s), r[0], r[1], r[2], r[3], r[4], self._freshness(r[6]))
+            for s, r in zip(scores, rows)
+            if float(s) >= self._min_sim
+        ]
+        # Основной ключ — «полка» score (округление до _TIE_BUCKET), вторичный — свежесть.
+        ranked.sort(key=lambda t: (round(t[0] / _TIE_BUCKET), t[6]), reverse=True)
+        return [t[:6] for t in ranked]
+
+    async def _handle_one(self, listing: Listing) -> bool:
         # Открываем вакансию в новой вкладке и читаем полное описание.
         details = await self._adapter.read_listing_details(listing)
         jd = details or listing.body
 
-        # LLM-оценка релевантности (если включена в конфиге).
-        if self._flt.check_relevance:
-            verdict = self._brain.complete_json(
-                system=self._prompts.listing_relevance,
-                user=f"Заголовок: {listing.title}\nОписание:\n{jd}",
-            )
-            if not verdict.get("relevant"):
-                logger.info("Пропуск '{}': {}", listing.title, verdict.get("reason", "—"))
-                return
+        # Откликаемся на всё, что прошло поиск (URL) и ключевые слова — без
+        # LLM-оценки релевантности. Отсев мусора — через exclude_keywords.
 
         # Черновик письма ПОД полное описание вакансии.
         draft = self._brain.complete(
@@ -129,7 +324,7 @@ class ListingHunter:
             kind="отклик на объявление", context=listing.title, proposed=letter
         )
         if not approved:
-            return  # dry-run или отклонено — ничего не отправляем и не записываем
+            return False  # dry-run или отклонено — не отправляем, из очереди не убираем
 
         # callback для вопросов работодателя: свободный текст -> короткий ответ,
         # варианты -> выбор одного из них. Контекст — описание вакансии.
@@ -140,9 +335,10 @@ class ListingHunter:
 
         await self._adapter.respond_to_listing(listing, letter, answer_question)
         self._store.record_application(
-            listing.id, listing.title, listing.url, "applied", letter
+            self._profile, listing.id, listing.title, listing.url, "applied", letter
         )
         logger.info("✅ Откликнулся: {} — {}", listing.title, listing.url)
+        return True
 
     async def _pace(self) -> None:
         """Человеческая пауза между вакансиями (анти-детект/анти-спам)."""
@@ -150,5 +346,7 @@ class ListingHunter:
         if hi <= 0:
             return
         delay = random.uniform(self._flt.pace_min_seconds, hi)
-        logger.debug("Пауза {:.0f}с перед следующей вакансией", delay)
+        # INFO (не DEBUG): чтобы пауза была видна в статусе виджета — иначе висит
+        # старое «✅ Откликнулся…» и кажется, что процесс завис.
+        logger.info("⏳ Пауза {:.0f}с перед следующей вакансией (анти-бот)", delay)
         await asyncio.sleep(delay)

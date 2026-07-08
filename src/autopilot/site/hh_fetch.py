@@ -1,0 +1,131 @@
+"""Лёгкое HTTP-чтение вакансии hh БЕЗ браузера (для обогащения пула).
+
+Страница вакансии /vacancy/<id> отдаётся обычным GET (в отличие от api.hh.ru, который
+за ddos-guard требует app-токен). Внутри страницы лежит `<template id="HH-Lux-InitialState">`
+с JSON вакансии, откуда берём точную дату публикации (publicationDate, ISO) и полное
+описание (description, HTML → текст). Если стейт не распарсился (смена вёрстки) —
+фолбэк по DOM: блок data-qa='vacancy-description' и текст-якорь «Вакансия опубликована».
+"""
+from __future__ import annotations
+
+import html
+import json
+import re
+
+import httpx
+from loguru import logger
+
+from .hh_selectors import Sel, parse_publication_date, vacancy_id
+
+# Похоже на настоящий десктоп-браузер: страница вакансии так отдаётся без вызова
+# ddos-guard (проверено). api.hh.ru закрыт отдельно и здесь не используется.
+_HEADERS = {
+    "User-Agent": (
+        "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
+        "(KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
+    ),
+    "Accept-Language": "ru,en;q=0.9",
+}
+_STATE_RE = re.compile(
+    r'<template[^>]*id="HH-Lux-InitialState"[^>]*>(.*?)</template>', re.S
+)
+_TAG_RE = re.compile(r"<[^>]+>")
+_WS_RE = re.compile(r"\s+")
+# Фолбэк-скрейп описания: содержимое блока data-qa='vacancy-description'.
+_DESC_RE = re.compile(
+    r"data-qa=\"vacancy-description\"[^>]*>(.*?)</div>", re.S
+)
+
+
+def _html_to_text(raw_html: str) -> str:
+    """HTML описания → плоский текст (снять теги, развернуть сущности, схлопнуть пробелы)."""
+    text = _TAG_RE.sub(" ", raw_html or "")
+    return _WS_RE.sub(" ", html.unescape(text)).strip()
+
+
+# Ниже этой длины считаем «описание» из стейта ненастоящим (SEO/employer-сниппет) и
+# идём в DOM-фолбэк. Полное JD всегда длиннее; короткие ключи description — не то.
+_MIN_DESC_LEN = 200
+
+
+def _collect(node, key: str, out: list, depth: int = 0) -> None:
+    """Собрать ВСЕ значения по ключу key в произвольно вложенном JSON (стейт hh)."""
+    if depth > 8:
+        return
+    if isinstance(node, dict):
+        val = node.get(key)
+        if val is not None and not isinstance(val, (dict, list)):
+            out.append(val)
+        for v in node.values():
+            _collect(v, key, out, depth + 1)
+    elif isinstance(node, list):
+        for v in node:
+            _collect(v, key, out, depth + 1)
+
+
+def parse_vacancy_page(raw: str) -> tuple[str, str]:
+    """(описание-текст, дата ISO YYYY-MM-DD) из HTML страницы вакансии.
+
+    Сначала из встроенного JSON-стейта (надёжно, точная дата), затем фолбэк по DOM.
+    Для описания берём САМОЕ ДЛИННОЕ значение ключа description (в стейте их несколько:
+    короткие — SEO/про работодателя; полное JD заведомо длиннее). Пустые строки — если
+    ничего не распознали."""
+    body, published = "", ""
+    m = _STATE_RE.search(raw or "")
+    if m:
+        try:
+            data = json.loads(html.unescape(m.group(1)))
+            descs: list = []
+            _collect(data, "description", descs)
+            longest = max((d for d in descs if isinstance(d, str)), key=len, default="")
+            if longest:
+                body = _html_to_text(longest)
+            pubs: list = []
+            _collect(data, "publicationDate", pubs)
+            for p in pubs:
+                if isinstance(p, str) and len(p) >= 10:
+                    published = p[:10]  # ISO-datetime → дата
+                    break
+        except (ValueError, TypeError):
+            logger.debug("hh_fetch: не разобрал HH-Lux-InitialState — фолбэк по DOM")
+    # Фолбэк по DOM, если стейт не дал описание (или дал подозрительно короткое) / дату.
+    if len(body) < _MIN_DESC_LEN:
+        dm = _DESC_RE.search(raw or "")
+        if dm:
+            dom_body = _html_to_text(dm.group(1))
+            if len(dom_body) > len(body):
+                body = dom_body
+    if not published:
+        idx = (raw or "").find(Sel.publication_anchor)
+        if idx >= 0:
+            published = parse_publication_date(raw[idx : idx + 120])
+    return body, published
+
+
+class HhFetcher:
+    """HTTP-клиент для чтения вакансий hh без браузера. Использовать как async-контекст."""
+
+    def __init__(self, timeout: float = 20.0) -> None:
+        self._client = httpx.AsyncClient(
+            headers=_HEADERS, timeout=timeout, follow_redirects=True
+        )
+
+    async def __aenter__(self) -> "HhFetcher":
+        return self
+
+    async def __aexit__(self, *exc) -> None:
+        await self._client.aclose()
+
+    async def fetch_vacancy(self, vid_or_url: str) -> tuple[str, str]:
+        """(описание-текст, дата ISO) для вакансии. Пустые строки — если не удалось."""
+        vid = vid_or_url if str(vid_or_url).isdigit() else vacancy_id(vid_or_url)
+        url = f"https://hh.ru/vacancy/{vid}"
+        try:
+            resp = await self._client.get(url)
+        except httpx.HTTPError as e:
+            logger.warning("hh_fetch: сеть/таймаут на {} — {}", url, e)
+            return "", ""
+        if resp.status_code != 200:
+            logger.warning("hh_fetch: {} -> HTTP {}", url, resp.status_code)
+            return "", ""
+        return parse_vacancy_page(resp.text)

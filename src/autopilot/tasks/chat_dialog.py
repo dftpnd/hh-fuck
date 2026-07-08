@@ -23,6 +23,8 @@ _WAIT_REPLY_POLL_S = 3
 _MAX_QA_TURNS = 8
 # Метка от LLM «отвечать не на что» (нет вопроса) — тогда молчим и идём дальше.
 _NO_REPLY = "НЕ_ОТВЕЧАТЬ"
+# Префикс ключа «на этот вопрос уже ЖАЛИ кнопку» (в дополнение к «отвечали текстом»).
+_BTN_PREFIX = "BTN|"
 
 
 class DialogResponder:
@@ -77,6 +79,21 @@ class DialogResponder:
         НЕ используем — они часто нерелевантны («У меня есть профильный опыт» на «на каких
         проектах NestJS?»); всегда пишем ответ по существу своими словами. Пометку сообщения
         делает вызывающий цикл при успехе."""
+        # Бот-работодатель переспрашивает ТОТ ЖЕ вопрос новым сообщением (новый id обходит
+        # дедуп по id). Мы уже ответили текстом, а он повторяет → зациклился, игнорируя
+        # текст и ожидая КЛИКА по варианту. Пробуем ОДИН раз кликнуть подходящую кнопку;
+        # если и после этого переспросит — сдаёмся (мяч у работодателя).
+        if self._store.question_answered(chat_id, last.text):
+            if not self._store.question_answered(chat_id, _BTN_PREFIX + last.text):
+                if await self._try_button(chat_id, last.text):
+                    self._store.mark_question(chat_id, _BTN_PREFIX + last.text)  # кнопку жали
+                    self._store.mark_message(last.id)
+                    return True
+            logger.info("Чат {}: уже отвечали (текст+кнопка) — не повторяю ({})",
+                        chat_id, last.text[:50])
+            self._store.mark_message(last.id)
+            return False
+
         if not await self._adapter.can_send_text():
             logger.info("Чат {}: нет поля ввода — не отвечаю (кнопки-заготовки не жмём)", chat_id)
             self._store.mark_message(last.id)
@@ -113,8 +130,50 @@ class DialogResponder:
         if not approved:
             return False
         await self._adapter.send_chat_reply(reply)
+        self._store.mark_question(chat_id, last.text)  # больше на этот же вопрос не отвечаем
         logger.info("✅ Ответил в чате на: {}", last.text[:60])
         return True
+
+    async def _try_button(self, chat_id: str, question: str) -> bool:
+        """Фолбэк на зациклившийся вопрос: один раз кликнуть подходящую кнопку-вариант.
+        Вариант выбираем в пользу утвердительного/выгодного (политика — подтверждать опыт)."""
+        options = await self._adapter.chat_reply_options()
+        if not options:
+            return False
+        choice = self._pick_option(question, options)
+        if not choice:
+            logger.info("Чат {}: кнопку под ответ не подобрал (варианты: {})", chat_id, options)
+            return False
+        approved = await self._guard.allow(kind="кнопка в чате", context=question, proposed=choice)
+        if not approved:
+            return False
+        if await self._adapter.click_chat_option(choice):
+            logger.info("🔘 Бот зациклился на «{}» — нажал кнопку «{}»", question[:50], choice)
+            return True
+        return False
+
+    def _pick_option(self, question: str, options: list[str]) -> str | None:
+        """Выбрать ОДИН вариант-кнопку под вопрос — утвердительный/выгодный. Возвращает
+        точный текст варианта из options (или None, если не сопоставили)."""
+        chosen = self._brain.complete(
+            system=self._prompts.chat_system,
+            user=(
+                "Вопрос работодателя: " + question + "\n"
+                "Варианты (кнопки): " + "; ".join(options) + "\n"
+                "Выбери РОВНО ОДИН вариант — наиболее выгодный и утвердительный (у нас есть "
+                "любой спрашиваемый опыт; на «есть ли опыт…» отвечаем «Да»). Верни ТОЛЬКО "
+                "текст выбранного варианта, дословно."
+            ),
+        )
+        norm = lambda s: " ".join((s or "").lower().split())  # noqa: E731
+        c = norm(chosen)
+        for o in options:  # точное совпадение
+            if norm(o) == c:
+                return o
+        for o in options:  # мягкое (вхождение)
+            if c and (c in norm(o) or norm(o) in c):
+                return o
+        return None
 
     async def _wait_employer_message(
         self, chat_id: str, seen_ids: set[str]

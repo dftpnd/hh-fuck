@@ -8,6 +8,8 @@
 """
 from __future__ import annotations
 
+import hashlib
+import json
 import sqlite3
 from pathlib import Path
 
@@ -16,13 +18,18 @@ CREATE TABLE IF NOT EXISTS handled_messages (
     message_id TEXT PRIMARY KEY,
     replied_at TEXT DEFAULT (datetime('now','localtime'))
 );
+-- Отклики ПО ПРОФИЛЮ (каждый аккаунт — свой человек/резюме): один и тот же
+-- vacancy_id может быть у нескольких профилей, поэтому ключ составной. Дедуп и
+-- суточный лимит считаются в пределах профиля.
 CREATE TABLE IF NOT EXISTS applications (
-    vacancy_id TEXT PRIMARY KEY,
+    profile    TEXT NOT NULL DEFAULT 'fullstack',
+    vacancy_id TEXT NOT NULL,
     title      TEXT,
     url        TEXT,
-    status     TEXT NOT NULL,        -- applied | failed
+    status     TEXT NOT NULL,        -- applied | failed | already | questions
     letter     TEXT,
-    created_at TEXT DEFAULT (datetime('now','localtime'))
+    created_at TEXT DEFAULT (datetime('now','localtime')),
+    PRIMARY KEY (profile, vacancy_id)
 );
 -- Наш статус по каждому чату + «отпечаток» состояния ячейки списка на момент
 -- обработки. Если отпечаток не изменился — чат можно пропустить НЕ открывая
@@ -36,6 +43,24 @@ CREATE TABLE IF NOT EXISTS chats (
     title       TEXT,
     updated_at  TEXT DEFAULT (datetime('now','localtime'))
 );
+-- Общий ПУЛ вакансий: скан складывает сюда всю найденную выдачу (union поисков),
+-- один раз на все профили. embedding — вектор описания (для подбора под резюме).
+-- «Отработанность» теперь ПО ПРОФИЛЮ (см. applications), поэтому глобального
+-- status здесь нет — пул общий, каждый профиль берёт из него релевантное.
+-- Скан кладёт лёгкую строку (body = текст карточки выдачи, вектор от неё). Отдельный
+-- проход enrich открывает вакансию, дописывает ПОЛНОЕ описание (body), дату публикации
+-- (published_at, ISO YYYY-MM-DD) и пересчитывает embedding от полного текста; enriched=1.
+CREATE TABLE IF NOT EXISTS queue (
+    vacancy_id   TEXT PRIMARY KEY,
+    group_name   TEXT NOT NULL,
+    title        TEXT,
+    url          TEXT,
+    body         TEXT,
+    embedding    BLOB,
+    published_at TEXT,
+    enriched     INTEGER NOT NULL DEFAULT 0,
+    found_at     TEXT DEFAULT (datetime('now','localtime'))
+);
 """
 
 
@@ -44,7 +69,47 @@ class Store:
         db_path.parent.mkdir(parents=True, exist_ok=True)
         self._conn = sqlite3.connect(db_path)
         self._conn.executescript(_SCHEMA)
+        self._migrate()
         self._conn.commit()
+
+    def _migrate(self) -> None:
+        """Дотянуть старую БД до текущей схемы (общий пул + отклики по профилю)."""
+        app_cols = {r[1] for r in self._conn.execute("PRAGMA table_info(applications)")}
+        if "profile" not in app_cols:
+            # Старая схема: PK по vacancy_id, без профиля. Пересоздаём с составным
+            # ключом; существующие отклики считаем профилем 'fullstack' (это была
+            # единственная учётка до профилей).
+            self._conn.executescript(
+                """
+                CREATE TABLE applications_new (
+                    profile    TEXT NOT NULL DEFAULT 'fullstack',
+                    vacancy_id TEXT NOT NULL,
+                    title      TEXT,
+                    url        TEXT,
+                    status     TEXT NOT NULL,
+                    letter     TEXT,
+                    created_at TEXT DEFAULT (datetime('now','localtime')),
+                    PRIMARY KEY (profile, vacancy_id)
+                );
+                INSERT INTO applications_new
+                    (profile, vacancy_id, title, url, status, letter, created_at)
+                    SELECT 'fullstack', vacancy_id, title, url, status, letter, created_at
+                    FROM applications;
+                DROP TABLE applications;
+                ALTER TABLE applications_new RENAME TO applications;
+                """
+            )
+        q_cols = {r[1] for r in self._conn.execute("PRAGMA table_info(queue)")}
+        if "embedding" not in q_cols:
+            self._conn.execute("ALTER TABLE queue ADD COLUMN embedding BLOB")
+        # Дата публикации и флаг «обогащена» (открыли вакансию, взяли полное описание
+        # + дату, пересчитали вектор). Старые строки — enriched=0, доберёт проход enrich.
+        if "published_at" not in q_cols:
+            self._conn.execute("ALTER TABLE queue ADD COLUMN published_at TEXT")
+        if "enriched" not in q_cols:
+            self._conn.execute(
+                "ALTER TABLE queue ADD COLUMN enriched INTEGER NOT NULL DEFAULT 0"
+            )
 
     # --- чат (не используется в hh v1) ---
     def message_seen(self, message_id: str) -> bool:
@@ -58,6 +123,23 @@ class Store:
             "INSERT OR IGNORE INTO handled_messages(message_id) VALUES (?)", (message_id,)
         )
         self._conn.commit()
+
+    # Дедуп по СОДЕРЖИМОМУ вопроса в пределах чата: hh-«ИИ-помощник» иногда переспрашивает
+    # тот же вопрос НОВЫМ сообщением (новый id) — дедуп по id это пропускает, и бот отвечает
+    # по кругу. Ключ = нормализованный текст вопроса, чтобы «уже отвечали» ловилось по смыслу.
+    @staticmethod
+    def _question_key(chat_id: str, text: str) -> str:
+        norm = " ".join((text or "").lower().split())
+        digest = hashlib.sha1(norm.encode("utf-8")).hexdigest()[:16]
+        return f"q:{chat_id}:{digest}"
+
+    def question_answered(self, chat_id: str, text: str) -> bool:
+        """Мы уже отвечали в этом чате на вопрос с таким (нормализованным) текстом?"""
+        return self.message_seen(self._question_key(chat_id, text))
+
+    def mark_question(self, chat_id: str, text: str) -> None:
+        """Запомнить, что на этот вопрос в этом чате уже ответили (защита от цикла переспросов)."""
+        self.mark_message(self._question_key(chat_id, text))
 
     # --- статусы чатов ---
     def chat_fingerprint(self, chat_id: str) -> str | None:
@@ -88,38 +170,172 @@ class Store:
         cur = self._conn.execute("SELECT state, COUNT(*) FROM chats GROUP BY state")
         return {row[0]: int(row[1]) for row in cur.fetchall()}
 
-    # --- отклики на вакансии ---
-    def has_application(self, vacancy_id: str) -> bool:
-        """Уже обрабатывали эту вакансию (успешно или с ошибкой)?"""
+    # --- отклики на вакансии (в пределах профиля) ---
+    def has_application(self, profile: str, vacancy_id: str) -> bool:
+        """Этот профиль уже обрабатывал эту вакансию (успешно или с ошибкой)?"""
         cur = self._conn.execute(
-            "SELECT 1 FROM applications WHERE vacancy_id = ?", (vacancy_id,)
+            "SELECT 1 FROM applications WHERE profile = ? AND vacancy_id = ?",
+            (profile, vacancy_id),
         )
         return cur.fetchone() is not None
 
     def record_application(
-        self, vacancy_id: str, title: str, url: str, status: str, letter: str | None
+        self, profile: str, vacancy_id: str, title: str, url: str,
+        status: str, letter: str | None,
     ) -> None:
         self._conn.execute(
-            "INSERT OR REPLACE INTO applications(vacancy_id, title, url, status, letter) "
-            "VALUES (?, ?, ?, ?, ?)",
-            (vacancy_id, title, url, status, letter),
+            "INSERT OR REPLACE INTO "
+            "applications(profile, vacancy_id, title, url, status, letter) "
+            "VALUES (?, ?, ?, ?, ?, ?)",
+            (profile, vacancy_id, title, url, status, letter),
         )
         self._conn.commit()
 
-    def applied_today(self) -> int:
-        """Сколько успешных откликов сделано сегодня (для дневного лимита)."""
+    def applied_today(self, profile: str) -> int:
+        """Сколько успешных откликов сделано профилем сегодня (для дневного лимита)."""
         cur = self._conn.execute(
             "SELECT COUNT(*) FROM applications "
-            "WHERE status = 'applied' AND date(created_at) = date('now','localtime')"
+            "WHERE profile = ? AND status = 'applied' "
+            "AND date(created_at) = date('now','localtime')",
+            (profile,),
         )
         return int(cur.fetchone()[0])
 
-    def stats(self) -> dict[str, int]:
-        """Сводка истории по статусам, напр. {'applied': 12, 'failed': 3}."""
+    def stats(self, profile: str) -> dict[str, int]:
+        """Сводка истории профиля по статусам, напр. {'applied': 12, 'failed': 3}."""
         cur = self._conn.execute(
-            "SELECT status, COUNT(*) FROM applications GROUP BY status"
+            "SELECT status, COUNT(*) FROM applications WHERE profile = ? GROUP BY status",
+            (profile,),
         )
         return {row[0]: int(row[1]) for row in cur.fetchall()}
+
+    # --- общий пул вакансий (скан наполняет, отклики каждого профиля берут релевантное) ---
+    def enqueue(
+        self, group_name: str, vacancy_id: str, title: str, url: str, body: str,
+        embedding: bytes | None = None,
+    ) -> bool:
+        """Положить вакансию в общий пул. False — уже была (дедуп по id).
+
+        Пул общий на все профили: сканим один раз. embedding — вектор описания для
+        подбора под резюме. Если вакансия уже есть, но без вектора — дописываем его.
+        """
+        cur = self._conn.execute(
+            "INSERT OR IGNORE INTO queue(vacancy_id, group_name, title, url, body, embedding) "
+            "VALUES (?, ?, ?, ?, ?, ?)",
+            (vacancy_id, group_name, title, url, body, embedding),
+        )
+        if cur.rowcount == 0 and embedding is not None:
+            self._conn.execute(
+                "UPDATE queue SET embedding = ? WHERE vacancy_id = ? AND embedding IS NULL",
+                (embedding, vacancy_id),
+            )
+        self._conn.commit()
+        return cur.rowcount > 0
+
+    def set_embedding(self, vacancy_id: str, embedding: bytes) -> None:
+        """Дописать вектор вакансии (бэкфилл для строк без embedding)."""
+        self._conn.execute(
+            "UPDATE queue SET embedding = ? WHERE vacancy_id = ?", (embedding, vacancy_id)
+        )
+        self._conn.commit()
+
+    def candidates_for(self, profile: str) -> list[tuple]:
+        """Вакансии пула, на которые ЭТОТ профиль ещё не откликался.
+
+        Строки: (vacancy_id, group_name, title, url, body, embedding, published_at).
+        published_at (ISO или None) — для тай-брейка по свежести при близких score."""
+        cur = self._conn.execute(
+            "SELECT q.vacancy_id, q.group_name, q.title, q.url, q.body, q.embedding, "
+            "       q.published_at "
+            "FROM queue q WHERE NOT EXISTS ("
+            "  SELECT 1 FROM applications a "
+            "  WHERE a.vacancy_id = q.vacancy_id AND a.profile = ?"
+            ")",
+            (profile,),
+        )
+        return cur.fetchall()
+
+    # --- обогащение пула (enrich): полное описание + дата публикации + вектор ---
+    def candidates_to_enrich(self, limit: int) -> list[tuple]:
+        """Строки пула, ещё не обогащённые (enriched=0): (vacancy_id, title, url).
+
+        Свежие сверху (по found_at убыв.) — обогащаем в первую очередь недавно
+        найденное. limit ограничивает объём одного прохода enrich."""
+        cur = self._conn.execute(
+            "SELECT vacancy_id, title, url FROM queue "
+            "WHERE enriched = 0 ORDER BY found_at DESC LIMIT ?",
+            (max(0, limit),),
+        )
+        return cur.fetchall()
+
+    def enrich_row(
+        self, vacancy_id: str, body: str, published_at: str | None, embedding: bytes
+    ) -> None:
+        """Записать полное описание + дату публикации + вектор от полного текста; enriched=1."""
+        self._conn.execute(
+            "UPDATE queue SET body = ?, published_at = ?, embedding = ?, enriched = 1 "
+            "WHERE vacancy_id = ?",
+            (body, published_at, embedding, vacancy_id),
+        )
+        self._conn.commit()
+
+    def unenriched_count(self) -> int:
+        """Сколько вакансий пула ещё не обогащены (для статуса/виджета)."""
+        cur = self._conn.execute("SELECT COUNT(*) FROM queue WHERE enriched = 0")
+        return int(cur.fetchone()[0])
+
+    def queue_counts(self) -> dict[str, int]:
+        """Размер общего пула по группам: {'Rust': 3, ...} (сколько всего спарсено)."""
+        cur = self._conn.execute(
+            "SELECT group_name, COUNT(*) FROM queue GROUP BY group_name"
+        )
+        return {row[0]: int(row[1]) for row in cur.fetchall()}
+
+    def write_scan_status(self, path: Path, group_names: list[str]) -> None:
+        """Записать per-group счётчики очереди в scan.json (его читает виджет).
+
+        group_names — все группы из конфига в исходном порядке (чтобы виджет
+        отрисовал кнопку на каждую, даже с нулём). Ошибки записи не критичны.
+        """
+        counts = self.queue_counts()
+        now = self._conn.execute("SELECT datetime('now','localtime')").fetchone()[0]
+        payload = {
+            "groups": [{"name": g, "pending": counts.get(g, 0)} for g in group_names],
+            # Остаток необогащённых вакансий пула (для кнопки enrich в виджете).
+            "unenriched": self.unenriched_count(),
+            "updated_at": now,
+        }
+        try:
+            path.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+        except OSError:
+            pass
+
+    # Состояния чата, в которых мы что-то сделали (ответили/вышли/заполнили форму) —
+    # именно это считаем «обработанными» чатами.
+    _CHAT_ACTED = ("answered", "left", "form_done", "form_manual")
+
+    def summary(self, profile: str) -> dict:
+        """Счётчики для виджета по профилю: его отклики и (общие) обработанные чаты."""
+        apps = self.stats(profile)
+        chats = self.chat_states()
+        now = self._conn.execute("SELECT datetime('now','localtime')").fetchone()[0]
+        return {
+            "applied_total": apps.get("applied", 0),
+            "applied_today": self.applied_today(profile),
+            "chats_total": sum(chats.values()),
+            "chats_acted": sum(chats.get(s, 0) for s in self._CHAT_ACTED),
+            "chats_answered": chats.get("answered", 0),
+            "updated_at": now,
+        }
+
+    def write_summary(self, path: Path, profile: str) -> None:
+        """Записать сводку профиля в JSON (его читает виджет). Ошибки записи не критичны."""
+        try:
+            path.write_text(
+                json.dumps(self.summary(profile), ensure_ascii=False), encoding="utf-8"
+            )
+        except OSError:
+            pass
 
     def close(self) -> None:
         self._conn.close()

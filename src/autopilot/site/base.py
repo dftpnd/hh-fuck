@@ -18,6 +18,11 @@ class AlreadyApplied(Exception):
     """На вакансию уже откликались (hh не показывает форму) — записать applied, пропустить."""
 
 
+class DailyLimitReached(Exception):
+    """hh исчерпал суточный лимит откликов (200/24ч) — форма недоступна. Прекратить
+    проход, вакансию оставить в очереди (не failed): станет доступна после сброса лимита."""
+
+
 @dataclass(slots=True)
 class ChatMessage:
     id: str
@@ -45,6 +50,9 @@ class Listing:
     title: str
     body: str
     url: str
+    # Дата публикации (ISO YYYY-MM-DD) — заполняется при обогащении (enrich), когда
+    # вакансию открывают целиком. На выдаче недоступна, поэтому по умолчанию пусто.
+    published_at: str = ""
 
 
 class SiteAdapter(Protocol):
@@ -52,6 +60,8 @@ class SiteAdapter(Protocol):
     # Открыть раздел чатов (и показать ВСЕ диалоги, не только непрочитанные:
     # «прочитано» ≠ «отвечено», ориентируемся на автора последнего сообщения).
     async def open_chat(self) -> None: ...
+    # Включить/выключить фильтр списка «только непрочитанные».
+    async def set_unread_filter(self, on: bool) -> None: ...
     # id диалогов-кандидатов (видимые, свежие сверху).
     async def chat_ids(self) -> list[str]: ...
     # Открыть диалог и вернуть его сообщения (author == "me" — наши).
@@ -61,12 +71,21 @@ class SiteAdapter(Protocol):
     async def can_send_text(self) -> bool: ...
     # Отправить текстовый ответ в СЕЙЧАС открытый диалог.
     async def send_chat_reply(self, text: str) -> None: ...
+    # Тексты кнопок быстрых ответов в диалоге (напр. «Да», «Нет») и клик по одной —
+    # фолбэк, когда бот-работодатель зациклился на текстовом ответе и ждёт клика.
+    async def chat_reply_options(self) -> list[str]: ...
+    async def click_chat_option(self, text: str) -> bool: ...
     # Выйти из СЕЙЧАС открытого диалога (меню «три точки» справа вверху →
     # «Выйти из чата»). Используется, когда работодатель прислал отказ.
     async def leave_chat(self) -> None: ...
     # Карточки диалогов из списка (со статусом/датой). recent_only=True — собрать
     # только свежие (стоп на чатах старше 2 дней), False — весь список (для очистки).
     async def chat_list_entries(self, recent_only: bool = False) -> list[ChatEntry]: ...
+    # Инкрементальный обход виртуализованного списка: карточки, СЕЙЧАС в DOM (без
+    # прокрутки), и шаг прокрутки вниз (True — сдвинулись, False — низ). Позволяет
+    # обрабатывать каждый свежий чат сразу, не собирая весь список заранее.
+    async def visible_chat_cells(self) -> list[ChatEntry]: ...
+    async def scroll_chat_list(self) -> bool: ...
     # Выйти из диалога по его id (открывает его и повторяет флоу leave_chat).
     async def leave_chat_by_id(self, chat_id: str) -> None: ...
     # Пройти список сверху вниз и выйти из всех отказов + чатов старше max_age_days,
@@ -79,6 +98,9 @@ class SiteAdapter(Protocol):
     # --- объявления ---
     async def open_listings(self) -> None: ...
     async def read_listings(self) -> list[Listing]: ...
+    # Прочитать вакансии ОДНОГО поиска (группы) по его URL, с пагинацией. Дедуп
+    # внутри поиска; вызывающий отвечает за дедуп между группами/историей.
+    async def read_search(self, url: str) -> list[Listing]: ...
     # Полное описание вакансии (открывается отдельно, напр. в новой вкладке).
     async def read_listing_details(self, listing: Listing) -> str: ...
     # answer_question(вопрос, варианты) -> ответ. Для свободного текста варианты =

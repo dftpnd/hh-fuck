@@ -2,20 +2,28 @@
 from __future__ import annotations
 
 import asyncio
+import signal
 
 from loguru import logger
 
 from .answerer import QuestionAnswerer
 from .browser import BrowserSession
 from .config import Settings, SiteBundle
+from .embed import Embedder
 from .llm import QwenBrain
+from .pause import PauseGate
 from .reviewer import LetterReviewer
 from .site import ADAPTERS
 from .store import Store
-from .tasks import ActionGuard, ChatResponder, ListingHunter
+from .tasks import ActionGuard, ChatResponder, ListingHunter, PoolEnricher
 
 
-async def _build(session: BrowserSession, settings: Settings, bundle: SiteBundle):
+async def _build(
+    session: BrowserSession,
+    settings: Settings,
+    bundle: SiteBundle,
+    pause_gate: PauseGate | None = None,
+):
     page = await session.page()
     try:
         adapter_cls = ADAPTERS[bundle.site.name]
@@ -37,11 +45,16 @@ async def _build(session: BrowserSession, settings: Settings, bundle: SiteBundle
     chat = ChatResponder(
         adapter, brain, store, guard, bundle.prompts,
         form_submit=not settings.dry_run, cv_path=settings.cv_path,
-        form_facts=bundle.form_facts,
+        form_facts=bundle.form_facts, pause_gate=pause_gate,
     )
     listings = ListingHunter(
         adapter, brain, store, guard, bundle.prompts, bundle.listings_filter,
         reviewer, answerer,
+        embedder=Embedder(settings.embed_model, settings.embed_device),
+        profile=settings.profile_name,
+        profile_text=bundle.profile,
+        min_similarity=settings.min_similarity,
+        pause_gate=pause_gate,
     )
     return chat, listings, store
 
@@ -76,61 +89,151 @@ async def run_cleanup(settings: Settings, bundle: SiteBundle, dry_run: bool = Fa
             store.close()
 
 
-# Пауза между проходами откликов внутри окна (чтобы не долбить выдачу подряд).
-_LISTINGS_GAP_S = 60
+# Короткая пауза между проходами откликов, когда прошлый дал новые отклики (не долбим подряд).
+_LISTINGS_GAP_S = 1
 
 
-async def run_forever(settings: Settings, bundle: SiteBundle) -> None:
-    """Цикл фазами: чат (обработать всё) → отклики в течение окна → снова чат …
+def _install_pause_gate() -> PauseGate:
+    """Мягкая пауза: SIGUSR1 — встать, SIGUSR2 — продолжить (шлёт виджет).
 
-    Последовательно, без параллельности: сначала полностью отрабатываем чат, потом
-    ~30 мин занимаемся откликами, затем возвращаемся в чат. Стартовая очистка чата —
-    один раз до цикла.
+    Флаг проверяется на границах шагов внутри проходов (wait_if_paused) и между ними.
     """
+    gate = PauseGate()
+    loop = asyncio.get_running_loop()
+    for sig, action in ((signal.SIGUSR1, gate.pause), (signal.SIGUSR2, gate.resume)):
+        try:
+            loop.add_signal_handler(sig, action)
+        except NotImplementedError:  # не-Unix — мягкой паузы не будет
+            logger.warning("Сигналы паузы недоступны на этой платформе")
+    return gate
+
+
+async def run_scan(
+    settings: Settings, bundle: SiteBundle, *, group_name: str | None = None
+) -> None:
+    """Разовый скан: одной группы (group_name) или ВСЕХ по очереди (None), затем выход.
+
+    Один проход по всей пагинации каждой цели в ОДНОМ окне (профиль браузера занят —
+    группы сканируются последовательно). По завершении процесс выходит сам (кнопка
+    скана в виджете гаснет — «сканер дошёл до конца»); повторное нажатие в виджете
+    шлёт SIGTERM и обрывает скан досрочно. scan.json обновляем после каждой группы,
+    чтобы счётчики в виджете росли по ходу.
+    """
+    all_groups = bundle.site.groups()
+    all_names = [g.name for g in all_groups]
+    if group_name is None:
+        targets = all_groups  # все группы подряд
+    else:
+        by_name = {g.name: g for g in all_groups}
+        if group_name not in by_name:
+            raise ValueError(
+                f"Неизвестная группа {group_name!r}. Доступны: {', '.join(all_names) or '—'}"
+            )
+        targets = [by_name[group_name]]
+    scan_path = settings.db_path.parent / "scan.json"
+
+    gate = _install_pause_gate()
     async with BrowserSession(
         settings.browser_profile_dir, settings.headless, settings.browser_slow_mo_ms
     ) as session:
-        chat, listings, store = await _build(session, settings, bundle)
-        if bundle.site.chat_cleanup_on_start:
-            await _safe(chat.cleanup_stale)()
-        window = bundle.site.listings_window_seconds
-        logger.info(
-            "Автопилот запущен. Цикл: чат → отклики ~{}мин → чат … dry_run={}",
-            max(1, window // 60), settings.dry_run,
-        )
+        _chat, listings, store = await _build(session, settings, bundle, pause_gate=gate)
+        store.write_scan_status(scan_path, all_names)  # снимок до старта
         try:
-            while True:
-                # 1) Чат: обработать всех, кто ждёт ответа (если пусто — быстро выходим).
-                await _safe(chat.run_once)()
-                # 2) Отклики в течение окна (~30 мин), потом снова в чат.
-                await _listings_window(listings, window)
+            for group in targets:
+                await gate.wait_if_paused()  # не начинать группу, стоя на паузе
+                logger.info("Скан группы «{}» запущен.", group.name)
+                await listings.scan_group(group)
+                store.write_scan_status(scan_path, all_names)  # после каждой группы
         finally:
+            store.write_scan_status(scan_path, all_names)  # итог (даже при обрыве)
             store.close()
 
 
-async def _listings_window(listings, window_s: int) -> None:
-    """Крутить проходы откликов ~window_s секунд, затем вернуться (в чат).
+async def run_enrich(settings: Settings, bundle: SiteBundle) -> None:
+    """Разовое обогащение пула БЕЗ браузера: HTTP-запросом добираем полное описание +
+    дату публикации + вектор от полного текста, затем выход.
 
-    Если два прохода подряд не дали новых откликов (лимит/пусто) — возвращаемся в чат
-    раньше, не выжидая всё окно вхолостую.
+    Браузер не нужен — страница вакансии отдаётся обычным GET (см. site.hh_fetch),
+    профиль браузера НЕ занимается (можно параллельно логиниться/сканить в другом окне).
+    Мягкая пауза (SIGUSR1/2) и человеческая задержка между запросами. По завершении
+    процесс выходит сам (кнопка в виджете гаснет); повторное нажатие шлёт SIGTERM и
+    обрывает досрочно. scan.json обновляем до и после — чтобы остаток необогащённых обновился.
     """
-    loop = asyncio.get_event_loop()
-    end = loop.time() + window_s
-    idle = 0
-    while loop.time() < end:
-        handled = 0
+    group_names = [g.name for g in bundle.site.groups()]
+    scan_path = settings.db_path.parent / "scan.json"
+
+    gate = _install_pause_gate()
+    store = Store(settings.db_path)
+    enricher = PoolEnricher(
+        store,
+        Embedder(settings.embed_model, settings.embed_device),
+        bundle.listings_filter,
+        pause_gate=gate,
+    )
+    store.write_scan_status(scan_path, group_names)  # снимок до старта
+    try:
+        await enricher.enrich_pool()
+    finally:
+        store.write_scan_status(scan_path, group_names)  # итог (даже при обрыве)
+        store.close()
+
+
+async def run_forever(settings: Settings, bundle: SiteBundle, *, phase: str) -> None:
+    """Постоянная работа автопилота в ОДНОЙ фазе (одно окно браузера).
+
+    Фазы запускаются по отдельности вручную (кнопками виджета), одновременно не бывают:
+      * phase="chat"  — крутим только чат: обработать всех ждущих, пауза, повтор;
+      * phase="apply" — крутим только отклики: проход выдачи, пауза (короче, если были
+        новые отклики; длиннее — если пусто/лимит), повтор.
+
+    Совмещённый режим (чат ↔ отклики в двух окнах) убран: один браузер-профиль → один
+    процесс, одно окно.
+    """
+    if phase not in ("chat", "apply"):
+        raise ValueError(f"Неизвестная фаза {phase!r}: ожидается 'chat' или 'apply'")
+
+    gate = _install_pause_gate()
+
+    # Сводки кладём рядом с БД — их читает виджет здоровья (блок «Автопилот»):
+    # stats-<profile>.json — отклики профиля (у каждого свои), scan.json — общий пул.
+    stats_path = settings.db_path.parent / f"stats-{settings.profile_name}.json"
+    scan_path = settings.db_path.parent / "scan.json"
+    group_names = [g.name for g in bundle.site.groups()]
+
+    async with BrowserSession(
+        settings.browser_profile_dir, settings.headless, settings.browser_slow_mo_ms
+    ) as session:
+        chat, listings, store = await _build(session, settings, bundle, pause_gate=gate)
+        store.write_summary(stats_path, settings.profile_name)  # снимок, чтоб виджет не пустовал
+        store.write_scan_status(scan_path, group_names)  # актуализируем счётчики групп
         try:
-            handled = await listings.run_once() or 0
-        except Exception:  # noqa: BLE001 — проход откликов не должен ронять процесс
-            logger.exception("Ошибка в проходе откликов — продолжаю")
-        idle = idle + 1 if handled == 0 else 0
-        if idle >= 2:
-            logger.info("Отклики: новых нет — раньше возвращаюсь в чат")
-            return
-        remaining = end - loop.time()
-        if remaining <= 0:
-            break
-        await asyncio.sleep(min(remaining, _LISTINGS_GAP_S))
+            if phase == "chat":
+                if bundle.site.chat_cleanup_on_start:
+                    await _safe(chat.cleanup_stale)()
+                logger.info("Автопилот запущен: только чат. dry_run={}", settings.dry_run)
+                while True:
+                    await gate.wait_if_paused()  # не начинать проход, стоя на паузе
+                    await _safe(chat.run_once)()
+                    store.write_summary(stats_path, settings.profile_name)
+                    await asyncio.sleep(bundle.site.chat_poll_seconds)
+            else:  # apply
+                logger.info(
+                    "Автопилот запущен: отклики из очереди скана. dry_run={}",
+                    settings.dry_run,
+                )
+                while True:
+                    await gate.wait_if_paused()  # не начинать проход, стоя на паузе
+                    handled = 0
+                    try:
+                        handled = await listings.apply_from_queue() or 0
+                    except Exception:  # noqa: BLE001 — проход не должен ронять процесс
+                        logger.exception("Ошибка в проходе откликов — продолжаю")
+                    store.write_summary(stats_path, settings.profile_name)
+                    store.write_scan_status(scan_path, group_names)  # очередь уменьшилась
+                    gap = _LISTINGS_GAP_S if handled else bundle.site.listings_poll_seconds
+                    await asyncio.sleep(gap)
+        finally:
+            store.close()
 
 
 def _safe(coro_fn):

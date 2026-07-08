@@ -1,10 +1,13 @@
-"""Клиент к локальному vLLM (Qwen3), OpenAI-совместимый API.
+"""Клиент к LLM по OpenAI-совместимому API (DeepSeek Platform по умолчанию).
 
-Ключевой нюанс, унаследованный из проекта mc-llm-bot: у Qwen3 нужно
-принудительно выключать режим "thinking", иначе модель тратит весь
-бюджет токенов на <think>...</think> и возвращает пустой ответ.
-Делается это через extra_body -> chat_template_kwargs, который vLLM
-пробрасывает в шаблон чата.
+Провайдер задаётся через настройки (LLM_BASE_URL / LLM_MODEL / LLM_API_KEY),
+поэтому один и тот же клиент работает с DeepSeek, OpenAI или локальным vLLM.
+
+Нюанс vLLM/Qwen3 (LLM_DISABLE_THINKING=true): у Qwen3 нужно принудительно
+выключать режим "thinking", иначе модель тратит весь бюджет токенов на
+<think>...</think> и возвращает пустой ответ. Делается это через extra_body ->
+chat_template_kwargs. Для DeepSeek/OpenAI этот флаг должен быть false, иначе
+запрос упадёт на неизвестном параметре.
 """
 from __future__ import annotations
 

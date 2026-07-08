@@ -20,6 +20,10 @@ class Sel:
 
     # --- страница вакансии /vacancy/<id> ---
     vacancy_description = "[data-qa='vacancy-description']"
+    # Дата публикации: у hh на этом блоке НЕТ стабильного data-qa (проверено на живой
+    # странице — просто <div>Вакансия опубликована <span>6 июля 2026</span> в Москве</div>).
+    # Поэтому находим блок по тексту-якорю и парсим дату из него (parse_publication_date).
+    publication_anchor = "Вакансия опубликована"
 
     # --- форма отклика (/applicant/vacancy_response?vacancyId=<id>) ---
     response_url = "https://hh.ru/applicant/vacancy_response?vacancyId={vid}"
@@ -66,6 +70,31 @@ def age_days(when: str, today: date) -> int:
         return (today - dt).days
     except (ValueError, IndexError):
         return 0
+
+
+_RU_MONTHS = {
+    "января": 1, "февраля": 2, "марта": 3, "апреля": 4, "мая": 5, "июня": 6,
+    "июля": 7, "августа": 8, "сентября": 9, "октября": 10, "ноября": 11, "декабря": 12,
+}
+# «… 5 июля 2026 …» (день, месяц-словом, год) в любом месте строки.
+_PUB_DATE_RE = re.compile(r"(\d{1,2})\s+([а-яё]+)\s+(\d{4})", re.IGNORECASE)
+
+
+def parse_publication_date(text: str) -> str:
+    """ISO-дата (YYYY-MM-DD) из фразы hh «Вакансия опубликована 5 июля 2026 …».
+
+    Пусто, если день/месяц/год не распознаны (селектор мог отдать не тот блок)."""
+    m = _PUB_DATE_RE.search(text or "")
+    if not m:
+        return ""
+    day, month_word, year = m.group(1), m.group(2).lower(), m.group(3)
+    month = _RU_MONTHS.get(month_word)
+    if month is None:
+        return ""
+    try:
+        return date(int(year), month, int(day)).isoformat()
+    except ValueError:
+        return ""
 
 
 def match_option(chosen: str, options: list[str]) -> int:

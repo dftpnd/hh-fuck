@@ -5,20 +5,56 @@
                       Логин сохранится в persistent-профиле, повторно не нужен.
   autopilot login-google — разовый вход в Google (для гугл-форм с обязательным входом).
   autopilot once    — один проход (чат + объявления). Для отладки селекторов.
-  autopilot run     — постоянная работа по расписанию.
+  autopilot run --chat  — постоянная работа: только чаты (одно окно).
+  autopilot run --scan [--group N] — разовый скан: группы N или всех групп подряд, и выход.
+  autopilot run --enrich — разово обогатить пул: открыть необогащённые вакансии, дописать
+                      полное описание + дату публикации + вектор от полного текста, и выход.
+  autopilot run --apply — постоянная работа: разбирать очередь скана (одно окно).
+  autopilot scan-status — переписать data/scan.json (группы + счётчики) без браузера.
   autopilot cleanup — выйти из чатов с отказом и старше 2 недель (--dry: только показать).
+
+  Фазы (чат / скан / отклики) запускаются по отдельности (вручную/кнопками виджета):
+  один браузер-профиль → один процесс, одно окно. Совмещённого режима нет. Скан
+  наполняет очередь по группам, отклики её разбирают.
 """
 from __future__ import annotations
 
 import argparse
 import asyncio
+import signal
+from pathlib import Path
 
 from loguru import logger
 
 from .browser import BrowserSession
 from .config import Settings, load_site_bundle
 from .logging_setup import setup_logging
-from .orchestrator import run_cleanup, run_forever, run_once
+from .orchestrator import run_cleanup, run_enrich, run_forever, run_once, run_scan
+from .store import Store
+
+
+def _apply_profile(settings: Settings, profile: str | None) -> Path | None:
+    """Настроить браузер-профиль и config-оверлей под профиль соискателя (аккаунт).
+
+    БД вакансий ОБЩАЯ на все профили (data/autopilot.db): сканим пул один раз,
+    дедуп/лимит/счётчики откликов — по профилю (колонка profile в applications).
+    По профилю различается только:
+      * аккаунт браузера (свой логин hh) — data/profiles/<name>/browser-profile;
+      * резюме/контакты (config-оверлей config/profiles/<name>.yaml).
+    fullstack (или без флага) — базовый: залогиненный data/browser-profile и
+    базовый config.yaml (без оверлея).
+    """
+    name = profile or "fullstack"
+    settings.profile_name = name
+    if name != "fullstack":
+        settings.browser_profile_dir = (
+            settings.db_path.parent / "profiles" / name / "browser-profile"
+        )
+        overlay = settings.config_path.parent / "profiles" / f"{name}.yaml"
+    else:
+        overlay = None
+    logger.info("Профиль {}: браузер {}", name, settings.browser_profile_dir)
+    return overlay
 
 
 async def _login(settings: Settings, url: str) -> None:
@@ -34,11 +70,31 @@ async def _login(settings: Settings, url: str) -> None:
         await asyncio.to_thread(input, "")
 
 
+async def _run_signalled(coro) -> None:
+    """Крутить бесконечную задачу, гасящуюся по SIGTERM/SIGINT.
+
+    По умолчанию SIGTERM убивает Python без разворачивания finally, и persistent-профиль
+    Chromium остался бы залоченным. Ловим сигнал → отменяем задачу → отрабатывает
+    `__aexit__` у BrowserSession (браузер закрывается, профиль освобождается).
+    """
+    loop = asyncio.get_running_loop()
+    task = asyncio.ensure_future(coro)
+    for sig in (signal.SIGTERM, signal.SIGINT):
+        try:
+            loop.add_signal_handler(sig, task.cancel)
+        except NotImplementedError:  # напр. не-Unix — тогда только KeyboardInterrupt
+            pass
+    try:
+        await task
+    except asyncio.CancelledError:
+        logger.info("Остановка по сигналу — закрываю браузер")
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(prog="autopilot")
     parser.add_argument(
         "command",
-        choices=["login", "login-google", "once", "run", "cleanup"],
+        choices=["login", "login-google", "once", "run", "scan-status", "cleanup"],
         help="что делать",
     )
     parser.add_argument("--log-level", default="INFO")
@@ -46,10 +102,39 @@ def main() -> None:
         "--dry", action="store_true",
         help="cleanup: только показать список чатов на выход, ничего не закрывая",
     )
+    parser.add_argument(
+        "--chat", action="store_true",
+        help="run: вести только чаты (одно окно). Взаимоисключающе с --apply",
+    )
+    parser.add_argument(
+        "--apply", action="store_true",
+        help="run: разбирать очередь скана — откликаться (одно окно)",
+    )
+    parser.add_argument(
+        "--scan", action="store_true",
+        help="run: разовый скан в очередь и выход (одной группы через --group или всех)",
+    )
+    parser.add_argument(
+        "--enrich", action="store_true",
+        help="run: разово обогатить пул (полное описание + дата + вектор) и выход",
+    )
+    parser.add_argument(
+        "--group", default=None,
+        help="run --scan: имя группы поиска (без него — сканируются все группы)",
+    )
+    parser.add_argument(
+        "--profile", default=None,
+        help="профиль соискателя (аккаунт): своя папка браузера/БД в "
+             "data/profiles/<name> и оверлей config/profiles/<name>.yaml поверх "
+             "базового config.yaml. fullstack/без флага — базовый конфиг и legacy-пути.",
+    )
     args = parser.parse_args()
 
     setup_logging(args.log_level)
     settings = Settings()
+    # Профиль настраивается до любой команды: login открывает браузер выбранного
+    # аккаунта, run/scan-status работают с его БД, конфигом и счётчиками.
+    overlay = _apply_profile(settings, args.profile)
 
     if args.command == "login":
         asyncio.run(_login(settings, settings.site_url))
@@ -59,13 +144,37 @@ def main() -> None:
         asyncio.run(_login(settings, "https://accounts.google.com/"))
         return
 
-    bundle = load_site_bundle(settings.config_path)
+    bundle = load_site_bundle(settings.config_path, overlay)
     if args.command == "once":
         asyncio.run(run_once(settings, bundle))
     elif args.command == "cleanup":
         asyncio.run(run_cleanup(settings, bundle, dry_run=args.dry))
-    else:
-        asyncio.run(run_forever(settings, bundle))
+    elif args.command == "scan-status":
+        # Без браузера: переписать data/scan.json из конфига и БД. Виджету — чтобы
+        # показать кнопки групп и число новых вакансий до первого запуска скана.
+        store = Store(settings.db_path)
+        try:
+            store.write_scan_status(
+                settings.db_path.parent / "scan.json",
+                [g.name for g in bundle.site.groups()],
+            )
+        finally:
+            store.close()
+    else:  # run — ровно одна фаза (одно окно), запускается вручную
+        chosen = [p for p, on in (("chat", args.chat), ("apply", args.apply),
+                                  ("scan", args.scan), ("enrich", args.enrich)) if on]
+        if len(chosen) != 1:
+            parser.error(
+                "для run укажите ровно одну фазу: --chat, --apply, --scan или --enrich"
+            )
+        phase = chosen[0]
+        if phase == "scan":
+            # --group N — одна группа; без --group — все группы подряд.
+            asyncio.run(_run_signalled(run_scan(settings, bundle, group_name=args.group)))
+        elif phase == "enrich":
+            asyncio.run(_run_signalled(run_enrich(settings, bundle)))
+        else:
+            asyncio.run(_run_signalled(run_forever(settings, bundle, phase=phase)))
 
 
 if __name__ == "__main__":

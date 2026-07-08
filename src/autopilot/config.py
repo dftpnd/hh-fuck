@@ -2,10 +2,20 @@
 from __future__ import annotations
 
 from pathlib import Path
+from urllib.parse import parse_qs, urlparse
 
 import yaml
-from pydantic import BaseModel
+from pydantic import BaseModel, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
+
+
+def _group_name_from_url(url: str) -> str:
+    """Имя группы поиска из URL — берём запрос `text=` (роль), иначе сам URL."""
+    try:
+        text = parse_qs(urlparse(url).query).get("text", [""])[0]
+    except ValueError:
+        text = ""
+    return text or url
 
 
 class Settings(BaseSettings):
@@ -13,12 +23,13 @@ class Settings(BaseSettings):
 
     model_config = SettingsConfigDict(env_file=".env", extra="ignore")
 
-    # LLM
-    llm_base_url: str = "http://192.168.1.116:30800/v1"
+    # LLM (DeepSeek Platform, OpenAI-совместимый API)
+    llm_base_url: str = "https://api.deepseek.com/v1"
     llm_api_key: str = "EMPTY"
-    llm_model: str = "qwen3-14b"
+    llm_model: str = "deepseek-chat"
     llm_max_tokens: int = 1024
-    llm_disable_thinking: bool = True
+    # thinking-хак (chat_template_kwargs) — только для vLLM/Qwen; для DeepSeek False.
+    llm_disable_thinking: bool = False
 
     # сайт
     site_url: str = "https://example.com"
@@ -35,10 +46,21 @@ class Settings(BaseSettings):
     # По умолчанию показываем окно браузера и замедляем действия, чтобы человек
     # видел, что делает бот. В Docker/без дисплея выставьте HEADLESS=true.
     headless: bool = False
-    browser_slow_mo_ms: int = 800
+    browser_slow_mo_ms: int = 150
 
     # путь к YAML-конфигу сайта
     config_path: Path = Path("./config/config.yaml")
+
+    # Эмбеддинги (подбор вакансий под резюме профиля). Модель многоязычная, локальная.
+    embed_model: str = "sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2"
+    # Устройство эмбеддингов: cpu (по умолчанию — не конкурировать с локальным LLM за
+    # видеопамять) или cuda (если GPU свободен).
+    embed_device: str = "cpu"
+    # Порог релевантности отклика: вакансии с косинусом ниже — пропускаем (0 — не резать).
+    min_similarity: float = 0.0
+    # Имя активного профиля (аккаунт/резюме). Ставит _apply_profile из --profile.
+    # Ключ дедупа/лимита/счётчиков откликов; БД вакансий при этом общая на все профили.
+    profile_name: str = "fullstack"
 
 
 class Selectors(BaseModel):
@@ -57,15 +79,33 @@ class Selectors(BaseModel):
     listing_response_submit: str
 
 
+class SearchGroup(BaseModel):
+    """Именованный поиск (роль): имя для виджета/очереди + URL выдачи."""
+
+    name: str
+    url: str
+
+
 class SiteConfig(BaseModel):
     name: str
-    chat_poll_seconds: int = 30
-    listings_poll_seconds: int = 300
-    # Цикл: чат (обработать всё) → отклики в течение этого окна → снова чат.
-    listings_window_seconds: int = 1800  # ~30 мин на отклики между обходами чата
-    # Несколько поисков (разные роли): бот проходит по всем, собирает и дедуплицирует.
-    # Если пусто — используется единственный listings_url (обратная совместимость).
-    listings_urls: list[str] = []
+    chat_poll_seconds: int = 30      # пауза между проходами в фазе чата
+    listings_poll_seconds: int = 300  # пауза между проходами в фазе откликов
+    # Именованные поиски (группы-роли): скан наполняет очередь по каждой отдельно,
+    # виджет показывает кнопку и число новых вакансий на группу. В YAML можно писать
+    # как объекты `{name, url}`, так и голые строки-URL (имя выведется из `text=`).
+    # Пусто — используется единственный listings_url (обратная совместимость).
+    listings_urls: list[SearchGroup] = []
+
+    @field_validator("listings_urls", mode="before")
+    @classmethod
+    def _coerce_groups(cls, v):
+        """Голую строку-URL превращаем в группу с именем из `text=`."""
+        if not isinstance(v, list):
+            return v
+        return [
+            {"name": _group_name_from_url(item), "url": item} if isinstance(item, str) else item
+            for item in v
+        ]
     # Стартовая очистка (полный скролл списка, выход из отказов/старше месяца).
     # По умолчанию ВЫКЛ — при старте бот смотрит только последние 2 дня (обычный проход).
     # Разовую полную очистку можно запустить командой `autopilot cleanup`.
@@ -77,7 +117,16 @@ class SiteConfig(BaseModel):
     listings_url: str
     # Сколько страниц выдачи собирать за проход (hh отдаёт ~20 вакансий/стр.).
     max_pages: int = 3
+    # Потолок страниц для РАЗОВОГО скана группы: скан идёт до конца выдачи (пустая
+    # страница/только дубли останавливают раньше), это лишь предохранитель от бесконечности.
+    scan_max_pages: int = 50
     selectors: Selectors | None = None
+
+    def groups(self) -> list[SearchGroup]:
+        """Именованные группы поиска. Пусто — единственный listings_url как одна группа."""
+        if self.listings_urls:
+            return self.listings_urls
+        return [SearchGroup(name=_group_name_from_url(self.listings_url), url=self.listings_url)]
 
 
 class ListingsFilter(BaseModel):
@@ -89,15 +138,16 @@ class ListingsFilter(BaseModel):
     # Человеческая пауза между вакансиями — случайная в этом диапазоне (секунды).
     pace_min_seconds: float = 20
     pace_max_seconds: float = 90
-    # Спрашивать ли у LLM, релевантна ли вакансия. Если False — откликаемся на
-    # всё, что прошло фильтр поиска (URL) и ключевые слова.
-    check_relevance: bool = True
+    # Обогащение пула (enrich): сколько вакансий открыть за один проход и короткая
+    # человеческая пауза между открытиями (только читаем, не откликаемся — пауза меньше).
+    enrich_max_per_run: int = 40
+    enrich_pace_min_seconds: float = 3
+    enrich_pace_max_seconds: float = 8
 
 
 class Prompts(BaseModel):
     chat_system: str
     listing_system: str
-    listing_relevance: str
     # Промпт ревьюера письма (второй проход). Пусто -> ревью пропускается.
     letter_review: str = ""
     # Ответы на вопросы работодателя: генерация ответа и его ужимание ревьюером.
@@ -114,16 +164,55 @@ class SiteBundle(BaseModel):
     # Факты о себе для заполнения анкет/гугл-форм (имя, контакты, стек, опыт и т.п.).
     # Держим в конфиге (не в коде), чтобы личные данные не попадали в репозиторий.
     form_facts: str = ""
+    # Единый текст профиля соискателя (резюме для LLM). Один источник правды:
+    # подставляется вместо плейсхолдера {profile} во все промпты при загрузке
+    # (см. _inline_profile). Правишь здесь — обновляется везде.
+    profile: str = ""
 
     site: SiteConfig
     listings_filter: ListingsFilter
     prompts: Prompts
 
 
-def load_site_bundle(path: Path) -> SiteBundle:
+def load_site_bundle(path: Path, overlay: Path | None = None) -> SiteBundle:
     if not path.exists():
         raise FileNotFoundError(
             f"Не найден {path}. Скопируйте config/config.example.yaml -> {path} и заполните селекторы."
         )
     data = yaml.safe_load(path.read_text(encoding="utf-8"))
-    return SiteBundle.model_validate(data)
+    # Оверлей профиля соискателя: накладывает личные поля (резюме, контакты, поиски)
+    # поверх базового конфига (промпты/фильтр/селекторы — общие). Нет файла — базовый как есть.
+    if overlay is not None and overlay.exists():
+        over = yaml.safe_load(overlay.read_text(encoding="utf-8")) or {}
+        data = _deep_merge(data, over)
+    bundle = SiteBundle.model_validate(data)
+    return _inline_profile(bundle)
+
+
+def _deep_merge(base: dict, over: dict) -> dict:
+    """Рекурсивно наложить `over` на `base`. Словари сливаются по ключам, всё
+    остальное (списки, скаляры) заменяется значением из `over` целиком."""
+    out = dict(base)
+    for key, value in over.items():
+        if isinstance(value, dict) and isinstance(out.get(key), dict):
+            out[key] = _deep_merge(out[key], value)
+        else:
+            out[key] = value
+    return out
+
+
+def _inline_profile(bundle: SiteBundle) -> SiteBundle:
+    """Подставляет единый текст профиля вместо плейсхолдера {profile} в промптах.
+
+    Так резюме соискателя хранится в одном поле (profile), а не дублируется в
+    каждом промпте. Если profile пуст — плейсхолдеры оставляем как есть.
+    """
+    profile = bundle.profile.strip()
+    if not profile:
+        return bundle
+    prompts = bundle.prompts
+    for field in type(prompts).model_fields:
+        value = getattr(prompts, field)
+        if isinstance(value, str) and "{profile}" in value:
+            setattr(prompts, field, value.replace("{profile}", profile))
+    return bundle

@@ -31,6 +31,15 @@ class ExampleSiteAdapter:
     async def open_chat(self) -> None:
         await self._page.goto(self._cfg.chat_url, wait_until="domcontentloaded")
 
+    async def set_unread_filter(self, on: bool) -> None:  # noqa: D401
+        pass  # шаблон: фильтра «только непрочитанные» нет
+
+    async def chat_reply_options(self) -> list[str]:  # noqa: D401
+        return []  # шаблон: кнопок быстрых ответов нет
+
+    async def click_chat_option(self, text: str) -> bool:  # noqa: D401
+        return False
+
     async def chat_ids(self) -> list[str]:
         return ["main"]
 
@@ -56,6 +65,13 @@ class ExampleSiteAdapter:
     async def chat_list_entries(self, recent_only: bool = False) -> list[ChatEntry]:  # noqa: D401
         return []
 
+    async def visible_chat_cells(self) -> list[ChatEntry]:  # noqa: D401
+        # Шаблон: список не виртуализирован — отдаём весь разом (за один шаг обхода).
+        return await self.chat_list_entries(recent_only=True)
+
+    async def scroll_chat_list(self) -> bool:  # noqa: D401
+        return False  # прокрутка не нужна: весь список уже в visible_chat_cells
+
     async def leave_chat_by_id(self, chat_id: str) -> None:  # noqa: D401 — не поддержано
         logger.info("example: leave_chat_by_id не поддержан — пропуск")
 
@@ -80,6 +96,11 @@ class ExampleSiteAdapter:
                 Listing(id=_stable_id(title, href), title=title, body=body, url=href)
             )
         return result
+
+    async def read_search(self, url: str) -> list[Listing]:
+        # Шаблонный адаптер: один поиск = одна страница выдачи по URL.
+        await self._page.goto(url, wait_until="domcontentloaded")
+        return await self.read_listings()
 
     async def read_listing_details(self, listing: Listing) -> str:
         # У шаблонного адаптера нет отдельной страницы вакансии — отдаём body.

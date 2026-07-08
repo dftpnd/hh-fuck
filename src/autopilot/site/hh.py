@@ -26,11 +26,20 @@ class HhAdapter:
     async def open_chat(self) -> None:
         await self._chat.open_chat()
 
+    async def set_unread_filter(self, on: bool) -> None:
+        await self._chat.set_unread_filter(on)
+
     async def chat_ids(self) -> list[str]:
         return await self._chat.chat_ids()
 
     async def chat_list_entries(self, recent_only: bool = False) -> list[ChatEntry]:
         return await self._chat.chat_list_entries(recent_only)
+
+    async def visible_chat_cells(self) -> list[ChatEntry]:
+        return await self._chat.visible_chat_cells()
+
+    async def scroll_chat_list(self) -> bool:
+        return await self._chat.scroll_chat_list()
 
     async def read_chat(self, chat_id: str) -> list[ChatMessage]:
         return await self._chat.read_chat(chat_id)
@@ -40,6 +49,12 @@ class HhAdapter:
 
     async def send_chat_reply(self, text: str) -> None:
         await self._chat.send_chat_reply(text)
+
+    async def chat_reply_options(self) -> list[str]:
+        return await self._chat.chat_reply_options()
+
+    async def click_chat_option(self, text: str) -> bool:
+        return await self._chat.click_chat_option(text)
 
     async def leave_chat(self) -> None:
         await self._chat.leave_chat()
@@ -59,6 +74,9 @@ class HhAdapter:
 
     async def read_listings(self) -> list[Listing]:
         return await self._listings.read_listings()
+
+    async def read_search(self, url: str) -> list[Listing]:
+        return await self._listings.read_search(url)
 
     async def read_listing_details(self, listing: Listing) -> str:
         return await self._listings.read_listing_details(listing)

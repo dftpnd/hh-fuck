@@ -15,6 +15,7 @@ from loguru import logger
 
 from ..config import Prompts
 from ..llm import QwenBrain
+from ..pause import PauseGate
 from ..site.base import SiteAdapter
 from ..store import Store
 from . import chat_rules
@@ -24,8 +25,10 @@ from .chat_forms import FormHandler
 from .guard import ActionGuard
 from .rejection import RejectionClassifier
 
-# Предохранитель на число открываемых диалогов за проход (свежих ≤2д обычно меньше).
+# Предохранитель на число просмотренных диалогов за проход (свежих ≤2д обычно меньше).
 _MAX_RECENT_CHATS = 100
+# Предохранитель на число шагов прокрутки списка за проход.
+_MAX_SCROLL_STEPS = 200
 
 
 class ChatState:
@@ -59,9 +62,11 @@ class ChatResponder:
         form_submit: bool = False,
         cv_path=None,
         form_facts: str = "",
+        pause_gate: PauseGate | None = None,
     ) -> None:
         self._adapter = adapter
         self._store = store
+        self._pause = pause_gate
         self._rejection = RejectionClassifier(brain)
         self._dialog = DialogResponder(adapter, brain, store, guard, prompts, self._rejection)
         self._forms = FormHandler(adapter, brain, store, prompts, form_submit, cv_path, form_facts)
@@ -71,42 +76,82 @@ class ChatResponder:
         return await self._cleaner.cleanup_stale(dry_run)
 
     async def run_once(self) -> None:
-        """Пройти по свежим (≤2д) диалогам и обработать те, где что-то изменилось.
+        """Два инкрементальных прохода по списку диалогов:
 
-        Свежие — вверху списка (recent_only останавливает скролл на чатах старше 2 дней).
+        1) фильтр «только непрочитанные» ВКЛ — СНАЧАЛА они: этим точно нужен ответ.
+           БЕЗ отсечки по возрасту и БЕЗ дедупа по отпечатку — открываем и отвечаем на
+           каждый непрочитанный (в т.ч. старше 2 дней), что упускал прежний проход.
+        2) фильтр ВЫКЛ — весь список, свежие (≤2д): ловит «прочитано, но не отвечено»
+           (мы открывали чат, но работодатель дописал позже). Дедуп по отпечатку ячейки
+           `{when}|{status}` — не менялся → пропуск без открытия.
 
-        Дедуп двухуровневый:
-          1) отпечаток ячейки `{when_text}|{status}` — если не менялся с прошлой обработки,
-             чат пропускаем НЕ открывая (без read_chat и LLM). Меняется, когда работодатель
-             пишет новое (сдвигается время/превью) → чат переоткрывается;
-          2) message_seen(id последнего сообщения) — внутри _handle_chat, чтобы не отвечать
-             дважды на одно и то же сообщение, если отпечаток сменился по другой причине."""
+        Список hh виртуализирован (ячейки выгружаются из DOM при прокрутке), поэтому
+        обходим инкрементально: обработали видимые карточки → шаг прокрутки → снова.
+        Повторных ответов не будет: _handle_chat дедупит по id последнего сообщения и по
+        автору (наш ход → idle)."""
         await self._adapter.open_chat()
-        entries = await self._adapter.chat_list_entries(recent_only=True)
-        recent = [e for e in entries if chat_rules.within_2days(e.when_text)]
-        logger.info("Собрано свежих карточек {}, из них ≤2д {}", len(entries), len(recent))
 
+        # Проход 1: непрочитанные — в первую очередь.
+        await self._adapter.set_unread_filter(True)
+        try:
+            seen1, acted1, _ = await self._sweep(skip_old=False, use_fingerprint=False)
+        finally:
+            await self._adapter.set_unread_filter(False)  # вернуть список к полному
+        logger.info("Чат [непрочитанные]: просмотрено {}, обработано {} — "
+                    "непрочитанные разобраны, возвращаюсь к обычному списку", seen1, acted1)
+
+        # Проход 2: весь список ≤2д — «прочитано, но не отвечено».
+        seen2, acted2, skipped2 = await self._sweep(skip_old=True, use_fingerprint=True)
+        logger.info("Чат [все ≤2д]: просмотрено {}, обработано {}, без изменений {}",
+                    seen2, acted2, skipped2)
+        logger.info("Статусы БД: {}", self._store.chat_states())
+
+    async def _sweep(self, *, skip_old: bool, use_fingerprint: bool) -> tuple[int, int, int]:
+        """Один инкрементальный проход по СЕЙЧАС отфильтрованному списку диалогов.
+
+        skip_old — останавливаться, дойдя до чатов старше 2 дней (для полного списка).
+        use_fingerprint — пропускать чаты без изменений отпечатка ячейки (оптимизация;
+        для прохода по непрочитанным отключаем — там важно открыть каждый).
+        Возвращает (просмотрено, обработано, пропущено_по_отпечатку)."""
+        seen: set[str] = set()
         acted = skipped = 0
-        for e in recent[:_MAX_RECENT_CHATS]:
-            fp = f"{e.when_text}|{e.status}"
-            if self._store.chat_fingerprint(e.id) == fp:
-                skipped += 1
-                continue
-            try:
-                state = await self._handle_chat(e)
-            except Exception:  # noqa: BLE001 — один диалог не должен ронять проход
-                logger.exception("Ошибка в диалоге {}", e.id)
-                continue
-            if state != ChatState.RETRY:  # временные сбои не запоминаем — переоткроем
-                self._store.set_chat_state(
-                    e.id, state, fp, e.employer or "", (e.title or "")[:80]
-                )
-            if state in _ACTED_STATES:
-                acted += 1
-        logger.info(
-            "Чат: свежих {}, обработано {}, без изменений {}. Статусы БД: {}",
-            len(recent), acted, skipped, self._store.chat_states(),
-        )
+        no_progress = 0
+        reached_old = False
+        for _ in range(_MAX_SCROLL_STEPS):
+            for e in await self._adapter.visible_chat_cells():
+                if e.id in seen:
+                    continue
+                seen.add(e.id)
+                if skip_old and not chat_rules.within_2days(e.when_text):
+                    reached_old = True  # ниже только чаты старше 2 дней
+                    continue
+                # Мягкая пауза: доработали предыдущий чат — встаём перед следующим.
+                if self._pause is not None:
+                    await self._pause.wait_if_paused()
+                fp = f"{e.when_text}|{e.status}"
+                if use_fingerprint and self._store.chat_fingerprint(e.id) == fp:
+                    skipped += 1
+                    continue
+                try:
+                    state = await self._handle_chat(e)
+                except Exception:  # noqa: BLE001 — один диалог не должен ронять проход
+                    logger.exception("Ошибка в диалоге {}", e.id)
+                    continue
+                if state != ChatState.RETRY:  # временные сбои не запоминаем — переоткроем
+                    self._store.set_chat_state(
+                        e.id, state, fp, e.employer or "", (e.title or "")[:80]
+                    )
+                if state in _ACTED_STATES:
+                    acted += 1
+            # Дошли до старых или упёрлись в предохранитель — дальше целей нет.
+            if reached_old or len(seen) >= _MAX_RECENT_CHATS:
+                break
+            # Цели в окне обработаны — прокручиваем на шаг; нет сдвига 3 раза → низ.
+            if await self._adapter.scroll_chat_list():
+                no_progress = 0
+            elif (no_progress := no_progress + 1) >= 3:
+                break
+        return len(seen), acted, skipped
 
     async def _handle_chat(self, entry) -> str:
         """Маршрутизация одного открытого чата в ChatState. Порядок веток важен:
@@ -149,7 +194,9 @@ class ChatResponder:
             self._store.mark_message(last.id)
             return ChatState.FINAL
         if self._store.message_seen(last.id):
-            return ChatState.IDLE  # это сообщение уже обрабатывали (дедуп)
+            return ChatState.IDLE  # это сообщение уже обрабатывали (дедуп по id)
+        # Переспрос уже отвеченного вопроса (новый id) НЕ отсекаем здесь: пусть уйдёт в
+        # respond() — там дедуп от повторного текста + фолбэк на кнопку, если бот зациклился.
         # Отвечаем ТОЛЬКО ботам-ассистентам; живого рекрутёра ведёт пользователь сам.
         if chat_rules.is_human_sender(last.author_name):
             logger.info("Чат {}: пишет человек ({}) — не отвечаю автоматически", chat_id, last.author_name)

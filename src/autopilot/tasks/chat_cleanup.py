@@ -21,6 +21,7 @@ class ChatCleaner:
         """Выйти из ВСЕХ чатов с отказом и старше _CLEANUP_MAX_AGE_DAYS. При dry_run —
         только показать план (один сбор списка), ничего не закрывая."""
         await self._adapter.open_chat()
+        await self._adapter.set_unread_filter(False)  # очистке нужен ВЕСЬ список
         if dry_run:
             entries = await self._adapter.chat_list_entries()
             targets = [e for e in entries if self._is_target(e)]

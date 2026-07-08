@@ -51,12 +51,20 @@ class HhChatOps:
         await page.bring_to_front()
         await page.goto("https://hh.ru/chat", wait_until="domcontentloaded", timeout=40000)
         await page.wait_for_timeout(3500)  # SPA
-        # Фильтр «только непрочитанные» должен быть ВЫКЛючен: «прочитано» ≠ «отвечено».
+        # Фильтром «только непрочитанные» управляет вызывающий (run_once — сперва ВКЛ
+        # для приоритета непрочитанных; cleanup — ВЫКЛ). Здесь не трогаем, чтобы не
+        # снимать уже выставленную пользователем галочку.
+
+    async def set_unread_filter(self, on: bool) -> None:
+        """Включить/выключить фильтр списка «только непрочитанные» (верх слева)."""
+        page = await self._chat()
         checked = await page.evaluate(
             "()=>{const w=document.querySelector(\"[data-qa='chatik-checkbox-only-unread']\");"
             "if(!w)return null;const i=w.querySelector('input[type=checkbox]')||w;return !!i.checked;}"
         )
-        if checked:
+        if checked is None:
+            return  # чекбокса нет (пустой список / другая раскладка)
+        if bool(checked) != on:
             await page.locator(Sel.chat_unread_filter).first.click()
             await page.wait_for_timeout(1500)
 
@@ -127,6 +135,64 @@ class HhChatOps:
         logger.info("hh: собрано диалогов после прокрутки: {}", len(entries))
         return entries
 
+    async def visible_chat_cells(self) -> list[ChatEntry]:
+        """Карточки диалогов, СЕЙЧАС присутствующие в DOM (без прокрутки).
+
+        Для инкрементального обхода: обрабатываем видимое, затем один шаг прокрутки.
+        Список виртуализирован — за раз в DOM лишь окно карточек."""
+        page = await self._chat()
+        raw = await page.evaluate(
+            r"""()=>{
+              const sel="[data-qa^='chatik-open-chat-']";
+              const whenOf=el=>((el.querySelector("[data-qa='chat-cell-creation-time']")||el.querySelector("[class*='time--']")||{}).innerText||'').trim();
+              const out=[];
+              document.querySelectorAll(sel).forEach(c=>{
+                const m=(c.getAttribute('data-qa')||'').match(/chatik-open-chat-(\d+)/); if(!m) return;
+                const q=s=>c.querySelector(s);
+                const lastEl=q("[class*='last-message--'][class*='last-message-color']")||q("[class*='last-message--']");
+                const status=(lastEl?lastEl.innerText:'')||'';
+                out.push({
+                  id:m[1],
+                  title:((q("[class*='title--']")||{}).innerText||'').trim(),
+                  employer:((q("[class*='subtitle--']")||{}).innerText||'').trim(),
+                  status:status.trim(),
+                  when:whenOf(c),
+                  rejected:(lastEl?/color_red/.test(lastEl.className):false)||/отказ/i.test(status),
+                });
+              });
+              return out;
+            }"""
+        )
+        today = datetime.now().date()
+        return [
+            ChatEntry(
+                id=x["id"], title=x["title"], employer=x["employer"],
+                status=x["status"], when_text=x["when"], rejected=bool(x["rejected"]),
+                age_days=age_days(x["when"], today),
+            )
+            for x in raw
+        ]
+
+    async def scroll_chat_list(self) -> bool:
+        """Прокрутить список диалогов на один экран вниз. True — прокрутка сдвинулась
+        (ниже могут быть новые карточки), False — низ списка достигнут."""
+        page = await self._chat()
+        moved = await page.evaluate(
+            r"""()=>{
+              const sel="[data-qa^='chatik-open-chat-']";
+              const first=document.querySelector(sel); if(!first) return false;
+              let sc=first.parentElement;
+              while(sc && sc!==document.body){const s=getComputedStyle(sc);
+                if(/(auto|scroll)/.test(s.overflowY)&&sc.scrollHeight>sc.clientHeight+5) break; sc=sc.parentElement;}
+              if(!sc||sc===document.body) sc=document.scrollingElement||document.documentElement;
+              const before=sc.scrollTop;
+              sc.scrollTop=Math.min(before+sc.clientHeight*0.85, sc.scrollHeight);
+              return sc.scrollTop>before+1;
+            }"""
+        )
+        await page.wait_for_timeout(500)  # дать виртуализованному списку дорисоваться
+        return bool(moved)
+
     async def read_chat(self, chat_id: str) -> list[ChatMessage]:
         page = await self._chat()
         cell = page.locator(f"[data-qa='chatik-open-chat-{chat_id}']").first
@@ -180,6 +246,38 @@ class HhChatOps:
         await page.wait_for_timeout(random.randint(300, 900))
         await page.locator(Sel.chat_send).first.click()
         logger.info("hh: отправлен ответ в чат")
+
+    async def chat_reply_options(self) -> list[str]:
+        """Тексты кнопок быстрых ответов в открытом диалоге (напр. «Да», «Нет»).
+
+        Нужны для фолбэка, когда бот-работодатель зациклился, игнорируя текст, и ждёт
+        клика по варианту. Кнопки hh — magritte-button (mode-secondary), без data-qa."""
+        page = await self._chat()
+        return await page.evaluate(
+            r"""()=>{
+              const out=[];
+              document.querySelectorAll("button[class*='magritte-button']").forEach(b=>{
+                const t=(b.innerText||'').trim();
+                if(t && t.length<=40 && /[a-zа-яё]/i.test(t) && /mode-secondary/.test(b.className))
+                  out.push(t);
+              });
+              return [...new Set(out)];
+            }"""
+        )
+
+    async def click_chat_option(self, text: str) -> bool:
+        """Кликнуть кнопку быстрого ответа с указанным текстом. False — не нашли/не видно."""
+        page = await self._chat()
+        await page.bring_to_front()
+        btn = page.get_by_role("button", name=text, exact=True).first
+        try:
+            await btn.wait_for(state="visible", timeout=3000)
+        except PWTimeout:
+            return False
+        await btn.click()
+        await page.wait_for_timeout(random.randint(400, 900))
+        logger.info("hh: нажал кнопку «{}»", text)
+        return True
 
     async def fill_form(self, url, answer, submit: bool, cv_path=None) -> dict:
         """Открыть Google-форму в новой вкладке (того же контекста) и заполнить её."""
