@@ -157,6 +157,8 @@ class Prompts(BaseModel):
     # Ответы на вопросы работодателя: генерация ответа и его ужимание ревьюером.
     question_answer: str = ""
     question_review: str = ""
+    # Ответ рекрутёру (кнопка «Ответить HR» в виджете). Пусто -> используется chat_system.
+    hr_reply: str = ""
 
 
 class SiteBundle(BaseModel):
