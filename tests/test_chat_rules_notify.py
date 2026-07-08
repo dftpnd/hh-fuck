@@ -17,6 +17,11 @@ def test_has_contacts_false_on_plain_text():
     assert not chat_rules.has_contacts("")
 
 
+def test_has_contacts_ignores_long_number_ids():
+    assert not chat_rules.has_contacts("вакансия id 98765432101")
+    assert not chat_rules.has_contacts("Артикул заказа 1234567890")
+
+
 def test_positive_keyword_hit():
     assert chat_rules.positive_keyword_hit("Хотим пригласить вас на собеседование")
     assert chat_rules.positive_keyword_hit("Готовы предложить оффер")
