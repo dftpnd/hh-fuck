@@ -169,6 +169,9 @@ class ChatResponder:
           это сообщение уже обрабатывали   → idle
           пишет живой рекрутёр             → HUMAN (ведёт пользователь)
           иначе                            → отвечаем текстом (ANSWERED/idle)
+
+        Побочный эффект: ветка INTERVIEW и позитивное/контактное сообщение
+        работодателя дополнительно шлют TG-уведомление (не меняет ветку).
         """
         chat_id = entry.id
         messages = await self._adapter.read_chat(chat_id)

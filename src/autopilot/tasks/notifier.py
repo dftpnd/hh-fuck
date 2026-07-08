@@ -29,12 +29,16 @@ class OutcomeNotifier:
 
     async def consider_interview(self, entry, last) -> None:
         """Назначено собеседование (статус ячейки). Пинг один раз на чат."""
+        if not self._tx.enabled:
+            return
         if not notifications_enabled(self._data_dir):
             return
         await self._emit("interview", "Собеседование назначено", entry, last)
 
     async def consider_message(self, entry, last) -> None:
         """Последнее сообщение работодателя: контакты → пинг; иначе LLM-позитив → пинг."""
+        if not self._tx.enabled:
+            return
         if not notifications_enabled(self._data_dir):
             return
         if chat_rules.has_contacts(last.text):
@@ -46,16 +50,15 @@ class OutcomeNotifier:
     async def _emit(self, event: str, title: str, entry, last) -> None:
         """Отправить пинг с дедупом по (чат, событие). Метим только при успехе."""
         key = f"notify:{event}:{entry.id}"
-        if self._store.message_seen(key):
-            return
         try:
-            ok = await self._tx.send(self._format(title, entry, last))
+            if self._store.message_seen(key):
+                return
+            if await self._tx.send(self._format(title, entry, last)):
+                self._store.mark_message(key)
+                logger.info("🔔 Уведомление ({}) отправлено: {}", event, entry.employer or entry.id)
         except Exception:  # noqa: BLE001 — уведомление не должно ронять проход по чату
             logger.exception("Ошибка отправки уведомления {}", key)
             return
-        if ok:
-            self._store.mark_message(key)
-            logger.info("🔔 Уведомление ({}) отправлено: {}", event, entry.employer or entry.id)
 
     def _format(self, title: str, entry, last) -> str:
         lines = [

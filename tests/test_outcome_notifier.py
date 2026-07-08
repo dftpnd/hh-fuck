@@ -24,8 +24,9 @@ class Msg:
 
 
 class FakeTransport:
-    def __init__(self, ok=True):
+    def __init__(self, ok=True, enabled=True):
         self.ok = ok
+        self.enabled = enabled
         self.sent = []
 
     async def send(self, text):
@@ -95,6 +96,27 @@ def test_disabled_toggle_blocks_send(tmp_path):
     finally:
         store.close()
     assert tr.sent == []
+
+
+def test_disabled_transport_skips_llm(tmp_path):
+    class RecordingPositive:
+        def __init__(self):
+            self.calls = 0
+        def is_positive(self, text):
+            self.calls += 1
+            return True
+
+    tr = FakeTransport(enabled=False)
+    clf = RecordingPositive()
+    store = Store(tmp_path / "db.sqlite")
+    n = OutcomeNotifier(tr, store, clf, "bulat", tmp_path)
+    try:
+        asyncio.run(n.consider_interview(Entry(), Msg()))
+        asyncio.run(n.consider_message(Entry(status=""), Msg(text="Хотим пригласить вас")))
+    finally:
+        store.close()
+    assert tr.sent == []
+    assert clf.calls == 0  # классификатор (LLM) не вызывается при выключенном транспорте
 
 
 def test_failed_send_not_deduped(tmp_path):
