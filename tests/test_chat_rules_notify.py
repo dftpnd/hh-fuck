@@ -1,0 +1,23 @@
+from autopilot.tasks import chat_rules
+
+
+def test_has_contacts_detects_phone():
+    assert chat_rules.has_contacts("Звоните +7 917 899-23-03")
+    assert chat_rules.has_contacts("мой тел 89178992303")
+
+
+def test_has_contacts_detects_telegram_and_email():
+    assert chat_rules.has_contacts("пишите в тг @recruiter_ivan")
+    assert chat_rules.has_contacts("почта hr@company.ru жду резюме")
+    assert chat_rules.has_contacts("https://t.me/hr_company")
+
+
+def test_has_contacts_false_on_plain_text():
+    assert not chat_rules.has_contacts("Расскажите про ваш опыт с React?")
+    assert not chat_rules.has_contacts("")
+
+
+def test_positive_keyword_hit():
+    assert chat_rules.positive_keyword_hit("Хотим пригласить вас на собеседование")
+    assert chat_rules.positive_keyword_hit("Готовы предложить оффер")
+    assert not chat_rules.positive_keyword_hit("Пришлите тестовое задание до пятницы")

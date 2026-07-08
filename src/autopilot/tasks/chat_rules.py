@@ -85,6 +85,45 @@ def status_is_rejection(status: str) -> bool:
     return any(mk in s for mk in _REJECT_STATUS_MARKERS)
 
 
+# --- Позитивные исходы (для TG-уведомлений) ---
+
+# Телефон: 10–11 цифр с опциональными +, пробелами, скобками, дефисами.
+_PHONE_RE = re.compile(r"(?:\+?\d[\s\-()]?){10,}")
+# Телеграм-ник @name (5+ символов) — но не e-mail (перед @ не должно быть слова).
+_TG_RE = re.compile(r"(?<![\w.])@[A-Za-z][A-Za-z0-9_]{4,}")
+_EMAIL_RE = re.compile(r"[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}")
+# Ссылки на мессенджеры/созвоны.
+_CONTACT_URL_RE = re.compile(
+    r"https?://(?:t\.me/|wa\.me/|api\.whatsapp\.com/|meet\.google\.com/|"
+    r"zoom\.us/|telemost\.yandex\.)", re.IGNORECASE
+)
+
+# Маркеры позитивного исхода — дешёвый гейт перед LLM (как _REJECT_MARKERS).
+_POSITIVE_MARKERS = (
+    "пригласить", "приглашаем", "приглашение", "оффер", "предложить работу",
+    "готовы предложить", "хотим предложить", "созвон", "созвониться", "свяжемся",
+    "свяжется", "выйти на связь", "пройти собеседование", "назначить собеседование",
+    "понравил", "заинтересовал", "берём", "выходите", "оформ",
+)
+
+
+def has_contacts(text: str) -> bool:
+    """В сообщении работодателя оставлены контакты для связи (телефон/тг/почта/ссылка)."""
+    t = text or ""
+    return bool(
+        _EMAIL_RE.search(t)
+        or _TG_RE.search(t)
+        or _CONTACT_URL_RE.search(t)
+        or _PHONE_RE.search(t)
+    )
+
+
+def positive_keyword_hit(text: str) -> bool:
+    """Дешёвый keyword-гейт позитива (без совпадений LLM не зовём)."""
+    low = (text or "").lower()
+    return any(mk in low for mk in _POSITIVE_MARKERS)
+
+
 def find_form_url(messages: list[ChatMessage]) -> str | None:
     """Последняя ссылка на Google-форму в сообщениях работодателя (не наших)."""
     found = None
