@@ -189,6 +189,14 @@ async def run_enrich(settings: Settings, bundle: SiteBundle) -> None:
         store.close()
 
 
+def reply_to_hr(settings: Settings, bundle: SiteBundle, hr_text: str) -> str:
+    """Черновик ответа рекрутёру: LLM (DeepSeek) отвечает от лица профиля (промпт
+    chat_system с резюме/фактами) на присланный текст HR. Без браузера — только вызов
+    LLM. Возвращает готовый текст ответа (его виджет кладёт в буфер обмена)."""
+    brain = QwenBrain(settings)
+    return brain.complete(bundle.prompts.chat_system, hr_text.strip())
+
+
 async def run_forever(settings: Settings, bundle: SiteBundle, *, phase: str) -> None:
     """Постоянная работа автопилота в ОДНОЙ фазе (одно окно браузера).
 

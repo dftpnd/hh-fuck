@@ -22,6 +22,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import signal
+import sys
 from pathlib import Path
 
 from loguru import logger
@@ -29,7 +30,14 @@ from loguru import logger
 from .browser import BrowserSession
 from .config import Settings, load_site_bundle
 from .logging_setup import setup_logging
-from .orchestrator import run_cleanup, run_enrich, run_forever, run_once, run_scan
+from .orchestrator import (
+    reply_to_hr,
+    run_cleanup,
+    run_enrich,
+    run_forever,
+    run_once,
+    run_scan,
+)
 from .store import Store
 
 
@@ -94,7 +102,7 @@ def main() -> None:
     parser = argparse.ArgumentParser(prog="autopilot")
     parser.add_argument(
         "command",
-        choices=["login", "login-google", "once", "run", "scan-status", "cleanup"],
+        choices=["login", "login-google", "once", "run", "scan-status", "cleanup", "reply-hr"],
         help="что делать",
     )
     parser.add_argument("--log-level", default="INFO")
@@ -145,6 +153,15 @@ def main() -> None:
         return
 
     bundle = load_site_bundle(settings.config_path, overlay)
+    if args.command == "reply-hr":
+        # Черновик ответа рекрутёру: текст HR приходит в stdin, готовый ответ — в stdout
+        # (его виджет кладёт в буфер обмена). Логи идут в stderr, stdout остаётся чистым.
+        hr_text = sys.stdin.read().strip()
+        if not hr_text:
+            print("пустой ввод: нет текста HR в stdin", file=sys.stderr)
+            raise SystemExit(2)
+        print(reply_to_hr(settings, bundle, hr_text))
+        return
     if args.command == "once":
         asyncio.run(run_once(settings, bundle))
     elif args.command == "cleanup":
