@@ -70,7 +70,9 @@ class ChatResponder:
         self._pause = pause_gate
         self._notify = notifier
         self._rejection = RejectionClassifier(brain)
-        self._dialog = DialogResponder(adapter, brain, store, guard, prompts, self._rejection)
+        self._dialog = DialogResponder(
+            adapter, brain, store, guard, prompts, self._rejection, self._pause
+        )
         self._forms = FormHandler(adapter, brain, store, prompts, form_submit, cv_path, form_facts)
         self._cleaner = ChatCleaner(adapter)
 

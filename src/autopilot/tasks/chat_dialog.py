@@ -12,6 +12,7 @@ from loguru import logger
 
 from ..config import Prompts
 from ..llm import QwenBrain
+from ..pause import PauseGate
 from ..site.base import ChatMessage, SiteAdapter
 from ..store import Store
 from . import chat_rules
@@ -31,6 +32,7 @@ class DialogResponder:
     def __init__(
         self, adapter: SiteAdapter, brain: QwenBrain, store: Store,
         guard: ActionGuard, prompts: Prompts, rejection: RejectionClassifier,
+        pause_gate: PauseGate | None = None,
     ) -> None:
         self._adapter = adapter
         self._brain = brain
@@ -38,6 +40,7 @@ class DialogResponder:
         self._guard = guard
         self._prompts = prompts
         self._rejection = rejection
+        self._pause = pause_gate
 
     async def respond(self, chat_id: str, messages: list[ChatMessage]) -> bool:
         """Провести переписку: отвечать, пока бот задаёт новые вопросы. True — если
@@ -46,6 +49,10 @@ class DialogResponder:
         answered_any = False
         seen_ids = {m.id for m in messages}
         for _ in range(_MAX_QA_TURNS):
+            # Мягкая пауза действует и ВНУТРИ диалога: между ходами опроса встаём, если
+            # нажали паузу в виджете (иначе пауза в фазе чата ждала бы конца всей переписки).
+            if self._pause is not None:
+                await self._pause.wait_if_paused()
             if not await self._answer_once(chat_id, messages, last):
                 break
             answered_any = True
@@ -182,6 +189,10 @@ class DialogResponder:
         за таймаут ничего не пришло (вопросы кончились)."""
         waited = 0
         while waited < _WAIT_REPLY_TIMEOUT_S:
+            # На паузе замираем прямо в ожидании ответа (пауза «на месте» ~за один poll);
+            # время паузы в таймаут не идёт — считаем только реально проведённое ожидание.
+            if self._pause is not None:
+                await self._pause.wait_if_paused()
             await asyncio.sleep(_WAIT_REPLY_POLL_S)
             waited += _WAIT_REPLY_POLL_S
             try:
