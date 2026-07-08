@@ -58,6 +58,16 @@ async def _build(
         form_submit=not settings.dry_run, cv_path=settings.cv_path,
         form_facts=bundle.form_facts, pause_gate=pause_gate, notifier=notifier,
     )
+    # Allow-list групп профиля: сверяем с реальными группами конфига и громко предупреждаем
+    # о неизвестных именах (опечатка в оверлее → профиль молча не берёт ничего).
+    known = {g.name for g in bundle.site.groups()}
+    unknown = [g for g in bundle.groups if g not in known]
+    if unknown:
+        logger.warning(
+            "Профиль '{}': группы не найдены в конфиге и будут проигнорированы: {}. "
+            "Доступны: {}",
+            settings.profile_name, ", ".join(unknown), ", ".join(sorted(known)),
+        )
     listings = ListingHunter(
         adapter, brain, store, guard, bundle.prompts, bundle.listings_filter,
         reviewer, answerer,
@@ -65,6 +75,7 @@ async def _build(
         profile=settings.profile_name,
         profile_text=bundle.profile,
         min_similarity=settings.min_similarity,
+        groups=bundle.groups,
         pause_gate=pause_gate,
     )
     return chat, listings, store

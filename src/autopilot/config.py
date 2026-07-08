@@ -177,6 +177,10 @@ class SiteBundle(BaseModel):
     # Telegram chat_id адресата уведомлений (СВОЙ у каждого профиля; в оверлее).
     # Пусто → уведомления для профиля выключены.
     telegram_chat_id: str = ""
+    # Allow-list групп поиска ЭТОГО профиля (имена из site.listings_urls). Пул общий на
+    # все группы, но профиль откликается только на вакансии своих групп — иначе фулстак
+    # ранжировал бы весь пул и брал чужое (Backend Go и т.п.). Пусто — все группы.
+    groups: list[str] = []
 
     site: SiteConfig
     listings_filter: ListingsFilter

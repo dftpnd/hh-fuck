@@ -47,6 +47,7 @@ class ListingHunter:
         profile: str,
         profile_text: str,
         min_similarity: float = 0.0,
+        groups: list[str] | None = None,
         pause_gate: PauseGate | None = None,
     ) -> None:
         self._adapter = adapter
@@ -63,6 +64,9 @@ class ListingHunter:
         # Текст резюме профиля — вектор для подбора релевантных вакансий (кэш ниже).
         self._profile_text = profile_text or ""
         self._min_sim = min_similarity
+        # Allow-list групп поиска этого профиля: из общего пула берём только вакансии
+        # своих групп. Пусто/None — весь пул (обратная совместимость).
+        self._groups = list(groups) if groups else []
         self._pvec: np.ndarray | None = None
         self._pause = pause_gate
 
@@ -284,7 +288,7 @@ class ListingHunter:
         считаем эмбеддинг на лету и сохраняем в пул. При БЛИЗКИХ score (в пределах
         одной «полки» _TIE_BUCKET) выше ставим более свежие по дате публикации.
         """
-        rows = self._store.candidates_for(self._profile)
+        rows = self._store.candidates_for(self._profile, self._groups or None)
         if not rows:
             return []
         # Бэкфилл векторов, которых нет (одним батчем).

@@ -239,20 +239,32 @@ class Store:
         )
         self._conn.commit()
 
-    def candidates_for(self, profile: str) -> list[tuple]:
+    def candidates_for(
+        self, profile: str, groups: list[str] | None = None
+    ) -> list[tuple]:
         """Вакансии пула, на которые ЭТОТ профиль ещё не откликался.
+
+        groups — allow-list групп поиска этого профиля: пул общий на все группы, но
+        профиль берёт только вакансии своих (иначе фулстак ранжировал бы и чужие
+        Backend Go / Rust и откликался на них). None или пустой список — все группы
+        (обратная совместимость: профиль без allow-list видит весь пул).
 
         Строки: (vacancy_id, group_name, title, url, body, embedding, published_at).
         published_at (ISO или None) — для тай-брейка по свежести при близких score."""
-        cur = self._conn.execute(
+        sql = (
             "SELECT q.vacancy_id, q.group_name, q.title, q.url, q.body, q.embedding, "
             "       q.published_at "
             "FROM queue q WHERE NOT EXISTS ("
             "  SELECT 1 FROM applications a "
             "  WHERE a.vacancy_id = q.vacancy_id AND a.profile = ?"
-            ")",
-            (profile,),
+            ")"
         )
+        params: list = [profile]
+        if groups:
+            placeholders = ",".join("?" for _ in groups)
+            sql += f" AND q.group_name IN ({placeholders})"
+            params.extend(groups)
+        cur = self._conn.execute(sql, params)
         return cur.fetchall()
 
     # --- обогащение пула (enrich): полное описание + дата публикации + вектор ---
