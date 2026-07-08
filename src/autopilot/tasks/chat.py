@@ -63,10 +63,12 @@ class ChatResponder:
         cv_path=None,
         form_facts: str = "",
         pause_gate: PauseGate | None = None,
+        notifier=None,
     ) -> None:
         self._adapter = adapter
         self._store = store
         self._pause = pause_gate
+        self._notify = notifier
         self._rejection = RejectionClassifier(brain)
         self._dialog = DialogResponder(adapter, brain, store, guard, prompts, self._rejection)
         self._forms = FormHandler(adapter, brain, store, prompts, form_submit, cv_path, form_facts)
@@ -187,12 +189,16 @@ class ChatResponder:
             return ChatState.IDLE  # наш ход сделан — ждём работодателя
         if chat_rules.is_interview(entry.status):
             logger.info("Чат {}: собеседование — не отвечаю", entry.employer or chat_id)
+            if self._notify is not None:
+                await self._notify.consider_interview(entry, last)
             return ChatState.INTERVIEW
         if self._rejection.is_rejection(last.text):  # отказ по тексту: keyword-гейт + LLM
             return await self._leave(chat_id, entry, last.text[:50])
         if chat_rules.looks_final(last.text):
             self._store.mark_message(last.id)
             return ChatState.FINAL
+        if self._notify is not None:
+            await self._notify.consider_message(entry, last)
         if self._store.message_seen(last.id):
             return ChatState.IDLE  # это сообщение уже обрабатывали (дедуп по id)
         # Переспрос уже отвеченного вопроса (новый id) НЕ отсекаем здесь: пусть уйдёт в

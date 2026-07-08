@@ -11,11 +11,14 @@ from .browser import BrowserSession
 from .config import Settings, SiteBundle
 from .embed import Embedder
 from .llm import QwenBrain
+from .notify import TelegramNotifier
 from .pause import PauseGate
 from .reviewer import LetterReviewer
 from .site import ADAPTERS
 from .store import Store
 from .tasks import ActionGuard, ChatResponder, ListingHunter, PoolEnricher
+from .tasks.notifier import OutcomeNotifier
+from .tasks.positive import PositiveClassifier
 
 
 async def _build(
@@ -41,11 +44,19 @@ async def _build(
         brain, bundle.prompts.question_answer, bundle.prompts.question_review
     )
 
+    notifier = OutcomeNotifier(
+        TelegramNotifier(settings.telegram_bot_token, bundle.telegram_chat_id),
+        store,
+        PositiveClassifier(brain),
+        settings.profile_name,
+        data_dir=settings.db_path.parent,
+    )
+
     # form_submit: реально отправлять заполненную форму только вне dry-run.
     chat = ChatResponder(
         adapter, brain, store, guard, bundle.prompts,
         form_submit=not settings.dry_run, cv_path=settings.cv_path,
-        form_facts=bundle.form_facts, pause_gate=pause_gate,
+        form_facts=bundle.form_facts, pause_gate=pause_gate, notifier=notifier,
     )
     listings = ListingHunter(
         adapter, brain, store, guard, bundle.prompts, bundle.listings_filter,

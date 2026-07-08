@@ -41,6 +41,10 @@ listings_filter:
 profile: |
   ← ЗАМЕНИТЕ на свой профиль: должность, ключевой стек, опыт, формат работы.
 
+# Telegram chat_id адресата уведомлений о позитивных исходах чата (профиль fullstack).
+# Узнать id: напишите боту /start и запустите scripts/notify_test.py. Пусто → выключено.
+telegram_chat_id: ""
+
 # Промпты для LLM
 prompts:
   chat_system: |

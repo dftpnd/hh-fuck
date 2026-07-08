@@ -80,3 +80,6 @@ form_facts: >-
   стек — Go, Node.js, TypeScript, NestJS, Express, Rust, PostgreSQL, Redis, ClickHouse,
   Kafka, gRPC, Docker, Kubernetes, Istio; образование — высшее, КГЭУ (2014), инженер;
   зарплата — от 300 000 ₽.
+
+# Telegram chat_id этого профиля (свой аккаунт TG). Пусто → уведомления выключены.
+telegram_chat_id: ""

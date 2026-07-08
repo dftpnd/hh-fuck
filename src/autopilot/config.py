@@ -62,6 +62,10 @@ class Settings(BaseSettings):
     # Ключ дедупа/лимита/счётчиков откликов; БД вакансий при этом общая на все профили.
     profile_name: str = "fullstack"
 
+    # Telegram-бот для уведомлений о позитивных исходах чата (общий на все профили).
+    # Пустой токен → уведомления выключены. Адресат (chat_id) — per-profile в YAML.
+    telegram_bot_token: str = ""
+
 
 class Selectors(BaseModel):
     chat_thread: str
@@ -168,6 +172,9 @@ class SiteBundle(BaseModel):
     # подставляется вместо плейсхолдера {profile} во все промпты при загрузке
     # (см. _inline_profile). Правишь здесь — обновляется везде.
     profile: str = ""
+    # Telegram chat_id адресата уведомлений (СВОЙ у каждого профиля; в оверлее).
+    # Пусто → уведомления для профиля выключены.
+    telegram_chat_id: str = ""
 
     site: SiteConfig
     listings_filter: ListingsFilter
