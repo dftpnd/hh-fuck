@@ -1,0 +1,109 @@
+import asyncio
+from dataclasses import dataclass
+
+from autopilot.store import Store
+from autopilot.tasks.notifier import OutcomeNotifier
+
+
+@dataclass
+class Entry:
+    id: str = "555"
+    title: str = "Backend-разработчик"
+    employer: str = "ООО Ромашка"
+    status: str = "собеседование"
+    when_text: str = "17:48"
+    rejected: bool = False
+
+
+@dataclass
+class Msg:
+    id: str = "m1"
+    author: str = "employer"
+    text: str = "Приглашаем вас на собеседование в четверг"
+    author_name: str = "Иван"
+
+
+class FakeTransport:
+    def __init__(self, ok=True):
+        self.ok = ok
+        self.sent = []
+
+    async def send(self, text):
+        self.sent.append(text)
+        return self.ok
+
+
+class YesPositive:
+    def is_positive(self, text):
+        return True
+
+
+class NoPositive:
+    def is_positive(self, text):
+        return False
+
+
+def _notifier(tmp_path, transport, classifier):
+    store = Store(tmp_path / "db.sqlite")
+    return OutcomeNotifier(transport, store, classifier, "bulat", tmp_path), store
+
+
+def test_interview_sends_once_and_dedups(tmp_path):
+    tr = FakeTransport()
+    n, store = _notifier(tmp_path, tr, NoPositive())
+    try:
+        asyncio.run(n.consider_interview(Entry(), Msg()))
+        asyncio.run(n.consider_interview(Entry(), Msg()))  # повтор — дедуп
+    finally:
+        store.close()
+    assert len(tr.sent) == 1
+    assert "[bulat]" in tr.sent[0]
+    assert "https://hh.ru/chat/555" in tr.sent[0]
+
+
+def test_contacts_trigger(tmp_path):
+    tr = FakeTransport()
+    n, store = _notifier(tmp_path, tr, NoPositive())
+    try:
+        asyncio.run(n.consider_message(Entry(status=""), Msg(text="тг @hr_ivan_company")))
+    finally:
+        store.close()
+    assert len(tr.sent) == 1
+    assert "Оставлены контакты" in tr.sent[0]
+
+
+def test_positive_trigger_via_llm(tmp_path):
+    tr = FakeTransport()
+    n, store = _notifier(tmp_path, tr, YesPositive())
+    try:
+        asyncio.run(n.consider_message(Entry(status=""), Msg(text="Хотим пригласить вас")))
+    finally:
+        store.close()
+    assert len(tr.sent) == 1
+    assert "Позитивный ответ" in tr.sent[0]
+
+
+def test_disabled_toggle_blocks_send(tmp_path):
+    from autopilot.notify import set_notifications_enabled
+
+    set_notifications_enabled(tmp_path, False)
+    tr = FakeTransport()
+    n, store = _notifier(tmp_path, tr, YesPositive())
+    try:
+        asyncio.run(n.consider_interview(Entry(), Msg()))
+        asyncio.run(n.consider_message(Entry(status=""), Msg(text="Хотим пригласить вас")))
+    finally:
+        store.close()
+    assert tr.sent == []
+
+
+def test_failed_send_not_deduped(tmp_path):
+    tr = FakeTransport(ok=False)  # отправка не удалась
+    n, store = _notifier(tmp_path, tr, NoPositive())
+    try:
+        asyncio.run(n.consider_interview(Entry(), Msg()))
+        tr.ok = True  # сеть починилась
+        asyncio.run(n.consider_interview(Entry(), Msg()))  # должен повторить
+    finally:
+        store.close()
+    assert len(tr.sent) == 2
