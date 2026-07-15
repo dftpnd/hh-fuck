@@ -75,6 +75,7 @@ async def _build(
         profile=settings.profile_name,
         profile_text=bundle.profile,
         min_similarity=settings.min_similarity,
+        apply_order=settings.apply_order,
         groups=bundle.groups,
         pause_gate=pause_gate,
     )
