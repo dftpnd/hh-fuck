@@ -32,6 +32,11 @@ from .guard import ActionGuard
 _TIE_BUCKET = 0.01
 
 
+def company_key(employer: str | None) -> str:
+    """Ключ дедупа по компании: нормализованное имя (регистр/пробелы не различаем)."""
+    return " ".join((employer or "").lower().split())
+
+
 class ListingHunter:
     def __init__(
         self,
@@ -47,6 +52,7 @@ class ListingHunter:
         profile: str,
         profile_text: str,
         min_similarity: float = 0.0,
+        apply_order: str = "relevance",
         groups: list[str] | None = None,
         pause_gate: PauseGate | None = None,
     ) -> None:
@@ -64,6 +70,7 @@ class ListingHunter:
         # Текст резюме профиля — вектор для подбора релевантных вакансий (кэш ниже).
         self._profile_text = profile_text or ""
         self._min_sim = min_similarity
+        self._order = apply_order
         # Allow-list групп поиска этого профиля: из общего пула берём только вакансии
         # своих групп. Пусто/None — весь пул (обратная совместимость).
         self._groups = list(groups) if groups else []
@@ -173,7 +180,7 @@ class ListingHunter:
                 await self._pause.wait_if_paused()
             self._store.enqueue(
                 group.name, listing.id, listing.title, listing.url, listing.body,
-                embed.to_blob(vec),
+                embed.to_blob(vec), listing.employer,
             )
         in_queue = self._store.queue_counts().get(group.name, 0)
         logger.info("Скан «{}» завершён: в очереди группы {} (из {} в выдаче)",
@@ -188,6 +195,10 @@ class ListingHunter:
         исключает такие). Каждый профиль независимо берёт свой топ, поэтому одна вакансия
         может достаться нескольким профилям — это допустимо. Порог min_similarity
         отсекает совсем нерелевантное. Возвращает число обработанных за проход.
+
+        Одной компании — не больше одного отклика в день: работодатели клонируют
+        вакансию по городам, и в порядке «по свежести» бот иначе откликался на все
+        копии подряд. Пропущенные копии остаются в пуле и доступны со следующего дня.
         """
         if self._store.applied_today(self._profile) >= self._flt.daily_limit:
             logger.info("Дневной лимит откликов достигнут ({}).", self._flt.daily_limit)
@@ -196,13 +207,17 @@ class ListingHunter:
         if not ranked:
             logger.info("Нет подходящих вакансий в пуле — нечего откликать.")
             return 0
+        order_label = "по свежести" if self._order == "fresh" else "по релевантности"
         logger.info(
-            "К отклику по релевантности: топ {} из {} кандидатов (лучший score={:.3f})",
-            min(len(ranked), self._flt.max_per_run), len(ranked), ranked[0][0],
+            "К отклику {}: топ {} из {} кандидатов (лучший score={:.3f})",
+            order_label, min(len(ranked), self._flt.max_per_run), len(ranked), ranked[0][0],
         )
 
+        applied_companies = {
+            company_key(e) for e in self._store.employers_applied_today(self._profile)
+        }
         handled = 0
-        for score, vid, _group, title, url, body in ranked:
+        for score, vid, _group, title, url, body, employer in ranked:
             if self._pause is not None:
                 await self._pause.wait_if_paused()
             if handled >= self._flt.max_per_run:
@@ -213,12 +228,20 @@ class ListingHunter:
                 break
             if self._store.has_application(self._profile, vid):
                 continue  # уже откликнулись (в этом проходе/ранее)
+            ckey = company_key(employer)
+            if ckey and ckey in applied_companies:
+                logger.info(
+                    "🏢 «{}» уже получила отклик сегодня — пропускаю: {} (вернётся завтра)",
+                    employer, title,
+                )
+                continue
 
             listing = Listing(id=vid, title=title, body=body or "", url=url)
             handled += 1
             logger.info("→ score={:.3f}: {}", score, title)
             try:
-                await self._handle_one(listing)
+                if await self._handle_one(listing) and ckey:
+                    applied_companies.add(ckey)
             except AlreadyApplied:
                 logger.info("↩️ Уже откликались ранее: {}", title)
                 self._store.record_application(
@@ -283,10 +306,11 @@ class ListingHunter:
     def _rank_candidates(self) -> list[tuple]:
         """Кандидаты пула, отсортированные по косинусу к резюме профиля (убыв.).
 
-        Строки: (score, vacancy_id, group_name, title, url, body). Ниже порога
-        min_similarity отсекаем. Вакансиям без вектора (дозаписаны старым сканом)
-        считаем эмбеддинг на лету и сохраняем в пул. При БЛИЗКИХ score (в пределах
-        одной «полки» _TIE_BUCKET) выше ставим более свежие по дате публикации.
+        Строки: (score, vacancy_id, group_name, title, url, body, employer). Ниже
+        порога min_similarity отсекаем. Вакансиям без вектора (дозаписаны старым
+        сканом) считаем эмбеддинг на лету и сохраняем в пул. При БЛИЗКИХ score
+        (в пределах одной «полки» _TIE_BUCKET) выше ставим более свежие по дате
+        публикации.
         """
         rows = self._store.candidates_for(self._profile, self._groups or None)
         if not rows:
@@ -304,16 +328,20 @@ class ListingHunter:
             dtype=np.float32,
         )
         scores = embed.cosine_scores(self._profile_vec(), mat)
-        # r[6] — published_at (может быть None у необогащённых). Оставляем контракт из
-        # 6 полей, дату используем только для сортировки.
+        # r[6] — published_at, r[7] — employer (могут быть None у необогащённых/старых).
+        # Свежесть кладём последним полем и используем только для сортировки.
         ranked = [
-            (float(s), r[0], r[1], r[2], r[3], r[4], self._freshness(r[6]))
+            (float(s), r[0], r[1], r[2], r[3], r[4], r[7] or "", self._freshness(r[6]))
             for s, r in zip(scores, rows)
             if float(s) >= self._min_sim
         ]
-        # Основной ключ — «полка» score (округление до _TIE_BUCKET), вторичный — свежесть.
-        ranked.sort(key=lambda t: (round(t[0] / _TIE_BUCKET), t[6]), reverse=True)
-        return [t[:6] for t in ranked]
+        if self._order == "fresh":
+            # Сначала самые свежие по дате публикации, score — вторичный тай-брейк.
+            ranked.sort(key=lambda t: (t[7], round(t[0] / _TIE_BUCKET)), reverse=True)
+        else:
+            # Основной ключ — «полка» score (округление до _TIE_BUCKET), вторичный — свежесть.
+            ranked.sort(key=lambda t: (round(t[0] / _TIE_BUCKET), t[7]), reverse=True)
+        return [t[:7] for t in ranked]
 
     async def _handle_one(self, listing: Listing) -> bool:
         # Открываем вакансию в новой вкладке и читаем полное описание.

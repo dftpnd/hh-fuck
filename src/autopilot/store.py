@@ -58,6 +58,7 @@ CREATE TABLE IF NOT EXISTS queue (
     body         TEXT,
     embedding    BLOB,
     published_at TEXT,
+    employer     TEXT,
     enriched     INTEGER NOT NULL DEFAULT 0,
     found_at     TEXT DEFAULT (datetime('now','localtime'))
 );
@@ -110,6 +111,11 @@ class Store:
             self._conn.execute(
                 "ALTER TABLE queue ADD COLUMN enriched INTEGER NOT NULL DEFAULT 0"
             )
+        # Имя компании (работодателя): скан берёт с карточки выдачи, enrich — со
+        # страницы вакансии. Нужен для правила «одной компании — один отклик в день»
+        # (одну и ту же вакансию выкладывают в разных городах). Старые строки — NULL.
+        if "employer" not in q_cols:
+            self._conn.execute("ALTER TABLE queue ADD COLUMN employer TEXT")
 
     # --- чат (не используется в hh v1) ---
     def message_seen(self, message_id: str) -> bool:
@@ -201,6 +207,23 @@ class Store:
         )
         return int(cur.fetchone()[0])
 
+    def employers_applied_today(self, profile: str) -> set[str]:
+        """Компании, получившие от профиля успешный отклик сегодня.
+
+        Работодателя берём из пула (join по vacancy_id): в applications его нет.
+        Основа правила «одной компании — один отклик в день» — одну вакансию часто
+        выкладывают в нескольких городах, и в порядке «по свежести» бот без этого
+        откликался на все копии подряд."""
+        cur = self._conn.execute(
+            "SELECT DISTINCT q.employer FROM applications a "
+            "JOIN queue q ON q.vacancy_id = a.vacancy_id "
+            "WHERE a.profile = ? AND a.status = 'applied' "
+            "AND date(a.created_at) = date('now','localtime') "
+            "AND q.employer IS NOT NULL AND q.employer != ''",
+            (profile,),
+        )
+        return {row[0] for row in cur.fetchall()}
+
     def stats(self, profile: str) -> dict[str, int]:
         """Сводка истории профиля по статусам, напр. {'applied': 12, 'failed': 3}."""
         cur = self._conn.execute(
@@ -212,23 +235,33 @@ class Store:
     # --- общий пул вакансий (скан наполняет, отклики каждого профиля берут релевантное) ---
     def enqueue(
         self, group_name: str, vacancy_id: str, title: str, url: str, body: str,
-        embedding: bytes | None = None,
+        embedding: bytes | None = None, employer: str = "",
     ) -> bool:
         """Положить вакансию в общий пул. False — уже была (дедуп по id).
 
         Пул общий на все профили: сканим один раз. embedding — вектор описания для
-        подбора под резюме. Если вакансия уже есть, но без вектора — дописываем его.
+        подбора под резюме. Если вакансия уже есть, но без вектора/работодателя —
+        дописываем недостающее.
         """
         cur = self._conn.execute(
-            "INSERT OR IGNORE INTO queue(vacancy_id, group_name, title, url, body, embedding) "
-            "VALUES (?, ?, ?, ?, ?, ?)",
-            (vacancy_id, group_name, title, url, body, embedding),
+            "INSERT OR IGNORE INTO "
+            "queue(vacancy_id, group_name, title, url, body, embedding, employer) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?)",
+            (vacancy_id, group_name, title, url, body, embedding, employer or None),
         )
-        if cur.rowcount == 0 and embedding is not None:
-            self._conn.execute(
-                "UPDATE queue SET embedding = ? WHERE vacancy_id = ? AND embedding IS NULL",
-                (embedding, vacancy_id),
-            )
+        if cur.rowcount == 0:
+            if embedding is not None:
+                self._conn.execute(
+                    "UPDATE queue SET embedding = ? "
+                    "WHERE vacancy_id = ? AND embedding IS NULL",
+                    (embedding, vacancy_id),
+                )
+            if employer:
+                self._conn.execute(
+                    "UPDATE queue SET employer = ? "
+                    "WHERE vacancy_id = ? AND (employer IS NULL OR employer = '')",
+                    (employer, vacancy_id),
+                )
         self._conn.commit()
         return cur.rowcount > 0
 
@@ -249,11 +282,12 @@ class Store:
         Backend Go / Rust и откликался на них). None или пустой список — все группы
         (обратная совместимость: профиль без allow-list видит весь пул).
 
-        Строки: (vacancy_id, group_name, title, url, body, embedding, published_at).
-        published_at (ISO или None) — для тай-брейка по свежести при близких score."""
+        Строки: (vacancy_id, group_name, title, url, body, embedding, published_at,
+        employer). published_at (ISO или None) — для тай-брейка по свежести при
+        близких score; employer (или None) — для правила «компании — один отклик в день»."""
         sql = (
             "SELECT q.vacancy_id, q.group_name, q.title, q.url, q.body, q.embedding, "
-            "       q.published_at "
+            "       q.published_at, q.employer "
             "FROM queue q WHERE NOT EXISTS ("
             "  SELECT 1 FROM applications a "
             "  WHERE a.vacancy_id = q.vacancy_id AND a.profile = ?"
@@ -281,14 +315,23 @@ class Store:
         return cur.fetchall()
 
     def enrich_row(
-        self, vacancy_id: str, body: str, published_at: str | None, embedding: bytes
+        self, vacancy_id: str, body: str, published_at: str | None, embedding: bytes,
+        employer: str = "",
     ) -> None:
-        """Записать полное описание + дату публикации + вектор от полного текста; enriched=1."""
+        """Записать полное описание + дату публикации + вектор от полного текста; enriched=1.
+
+        employer (если распознан) дописываем тоже — это бэкфилл для строк, попавших
+        в пул до появления колонки или без имени компании на карточке."""
         self._conn.execute(
             "UPDATE queue SET body = ?, published_at = ?, embedding = ?, enriched = 1 "
             "WHERE vacancy_id = ?",
             (body, published_at, embedding, vacancy_id),
         )
+        if employer:
+            self._conn.execute(
+                "UPDATE queue SET employer = ? WHERE vacancy_id = ?",
+                (employer, vacancy_id),
+            )
         self._conn.commit()
 
     def unenriched_count(self) -> int:

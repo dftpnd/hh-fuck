@@ -57,13 +57,15 @@ class PoolEnricher:
             for vid, title, url in rows:
                 if self._pause is not None:
                     await self._pause.wait_if_paused()
-                body, published = await fetcher.fetch_vacancy(url or vid)
+                body, published, employer = await fetcher.fetch_vacancy(url or vid)
                 if not body:
                     # Не отдалась/сменилась вёрстка — НЕ помечаем enriched, попробуем позже.
                     logger.warning("Обогащение: пустое описание '{}' — пропускаю", title)
                     continue
                 vec = self._embedder.encode_one(vac_text(title, body))
-                self._store.enrich_row(vid, body, published or None, embed.to_blob(vec))
+                self._store.enrich_row(
+                    vid, body, published or None, embed.to_blob(vec), employer
+                )
                 done += 1
                 logger.info("✅ Обогащено ({}): {} · дата {}", done, title, published or "—")
                 await self._pace()

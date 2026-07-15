@@ -63,14 +63,24 @@ def _collect(node, key: str, out: list, depth: int = 0) -> None:
             _collect(v, key, out, depth + 1)
 
 
-def parse_vacancy_page(raw: str) -> tuple[str, str]:
-    """(описание-текст, дата ISO YYYY-MM-DD) из HTML страницы вакансии.
+def _state_employer(data) -> str:
+    """Имя компании из стейта: vacancyView.company (visibleName — как на карточке)."""
+    vv = data.get("vacancyView") if isinstance(data, dict) else None
+    comp = vv.get("company") if isinstance(vv, dict) else None
+    if not isinstance(comp, dict):
+        return ""
+    name = comp.get("visibleName") or comp.get("name") or ""
+    return str(name).strip()
+
+
+def parse_vacancy_page(raw: str) -> tuple[str, str, str]:
+    """(описание-текст, дата ISO YYYY-MM-DD, имя компании) из HTML страницы вакансии.
 
     Сначала из встроенного JSON-стейта (надёжно, точная дата), затем фолбэк по DOM.
     Для описания берём САМОЕ ДЛИННОЕ значение ключа description (в стейте их несколько:
     короткие — SEO/про работодателя; полное JD заведомо длиннее). Пустые строки — если
     ничего не распознали."""
-    body, published = "", ""
+    body, published, employer = "", "", ""
     m = _STATE_RE.search(raw or "")
     if m:
         try:
@@ -86,6 +96,7 @@ def parse_vacancy_page(raw: str) -> tuple[str, str]:
                 if isinstance(p, str) and len(p) >= 10:
                     published = p[:10]  # ISO-datetime → дата
                     break
+            employer = _state_employer(data)
         except (ValueError, TypeError):
             logger.debug("hh_fetch: не разобрал HH-Lux-InitialState — фолбэк по DOM")
     # Фолбэк по DOM, если стейт не дал описание (или дал подозрительно короткое) / дату.
@@ -99,7 +110,7 @@ def parse_vacancy_page(raw: str) -> tuple[str, str]:
         idx = (raw or "").find(Sel.publication_anchor)
         if idx >= 0:
             published = parse_publication_date(raw[idx : idx + 120])
-    return body, published
+    return body, published, employer
 
 
 class HhFetcher:
@@ -116,16 +127,16 @@ class HhFetcher:
     async def __aexit__(self, *exc) -> None:
         await self._client.aclose()
 
-    async def fetch_vacancy(self, vid_or_url: str) -> tuple[str, str]:
-        """(описание-текст, дата ISO) для вакансии. Пустые строки — если не удалось."""
+    async def fetch_vacancy(self, vid_or_url: str) -> tuple[str, str, str]:
+        """(описание-текст, дата ISO, имя компании) для вакансии. Пустые строки — если не удалось."""
         vid = vid_or_url if str(vid_or_url).isdigit() else vacancy_id(vid_or_url)
         url = f"https://hh.ru/vacancy/{vid}"
         try:
             resp = await self._client.get(url)
         except httpx.HTTPError as e:
             logger.warning("hh_fetch: сеть/таймаут на {} — {}", url, e)
-            return "", ""
+            return "", "", ""
         if resp.status_code != 200:
             logger.warning("hh_fetch: {} -> HTTP {}", url, resp.status_code)
-            return "", ""
+            return "", "", ""
         return parse_vacancy_page(resp.text)

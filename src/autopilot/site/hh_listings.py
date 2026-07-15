@@ -94,7 +94,20 @@ class HhListingsOps:
         if not href:
             return None
         body = await self._card_summary(card, title)
-        return Listing(id=vacancy_id(href), title=title, body=body, url=href)
+        employer = await self._card_employer(card)
+        return Listing(
+            id=vacancy_id(href), title=title, body=body, url=href, employer=employer
+        )
+
+    async def _card_employer(self, card) -> str:
+        """Имя компании с карточки; пусто, если блока нет (анонимная вакансия и т.п.)."""
+        emp = card.locator(Sel.card_employer).first
+        try:
+            if await emp.count() == 0:
+                return ""
+            return (await emp.inner_text()).strip()
+        except PWTimeout:
+            return ""
 
     async def _card_summary(self, card, title: str) -> str:
         """Компактное описание из видимого текста карточки (полного текста на выдаче нет)."""

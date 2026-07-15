@@ -17,6 +17,7 @@ class Sel:
     # --- страница поиска /search/vacancy ---
     card = "[data-qa='vacancy-serp__vacancy'], [data-qa='vacancy-serp__vacancy_premium']"
     card_title = "[data-qa='serp-item__title']"
+    card_employer = "[data-qa='vacancy-serp__vacancy-employer-text']"
 
     # --- страница вакансии /vacancy/<id> ---
     vacancy_description = "[data-qa='vacancy-description']"
