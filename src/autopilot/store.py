@@ -265,13 +265,6 @@ class Store:
         self._conn.commit()
         return cur.rowcount > 0
 
-    def set_embedding(self, vacancy_id: str, embedding: bytes) -> None:
-        """Дописать вектор вакансии (бэкфилл для строк без embedding)."""
-        self._conn.execute(
-            "UPDATE queue SET embedding = ? WHERE vacancy_id = ?", (embedding, vacancy_id)
-        )
-        self._conn.commit()
-
     def candidates_for(
         self, profile: str, groups: list[str] | None = None
     ) -> list[tuple]:
@@ -283,11 +276,12 @@ class Store:
         (обратная совместимость: профиль без allow-list видит весь пул).
 
         Строки: (vacancy_id, group_name, title, url, body, embedding, published_at,
-        employer). published_at (ISO или None) — для тай-брейка по свежести при
-        близких score; employer (или None) — для правила «компании — один отклик в день»."""
+        employer, enriched). published_at (ISO или None) — для тай-брейка по свежести
+        при близких score; employer (или None) — для правила «компании — один отклик
+        в день»; enriched (0/1) — на необогащённые отклик запрещён."""
         sql = (
             "SELECT q.vacancy_id, q.group_name, q.title, q.url, q.body, q.embedding, "
-            "       q.published_at, q.employer "
+            "       q.published_at, q.employer, q.enriched "
             "FROM queue q WHERE NOT EXISTS ("
             "  SELECT 1 FROM applications a "
             "  WHERE a.vacancy_id = q.vacancy_id AND a.profile = ?"

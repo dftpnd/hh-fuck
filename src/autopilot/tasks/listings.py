@@ -194,7 +194,8 @@ class ListingHunter:
         Пул общий на все профили; «уже откликался» — по этому профилю (candidates_for
         исключает такие). Каждый профиль независимо берёт свой топ, поэтому одна вакансия
         может достаться нескольким профилям — это допустимо. Порог min_similarity
-        отсекает совсем нерелевантное. Возвращает число обработанных за проход.
+        отсекает совсем нерелевантное; необогащённые вакансии в отклик не идут
+        вовсе (см. _rank_candidates). Возвращает число обработанных за проход.
 
         Одной компании — не больше одного отклика в день: работодатели клонируют
         вакансию по городам, и в порядке «по свежести» бот иначе откликался на все
@@ -306,27 +307,24 @@ class ListingHunter:
     def _rank_candidates(self) -> list[tuple]:
         """Кандидаты пула, отсортированные по косинусу к резюме профиля (убыв.).
 
-        Строки: (score, vacancy_id, group_name, title, url, body, employer). Ниже
-        порога min_similarity отсекаем. Вакансиям без вектора (дозаписаны старым
-        сканом) считаем эмбеддинг на лету и сохраняем в пул. При БЛИЗКИХ score
-        (в пределах одной «полки» _TIE_BUCKET) выше ставим более свежие по дате
-        публикации.
+        Строки: (score, vacancy_id, group_name, title, url, body, employer).
+        Только обогащённые (enriched=1): у необогащённых вектор считан от карточки,
+        а не полного описания, и подбор врёт — на них НЕ откликаемся, а сообщаем
+        о них (лечится проходом enrich). Ниже порога min_similarity отсекаем.
+        При БЛИЗКИХ score (в пределах одной «полки» _TIE_BUCKET) выше ставим
+        более свежие по дате публикации.
         """
         rows = self._store.candidates_for(self._profile, self._groups or None)
+        skipped = sum(1 for r in rows if not r[8])
+        if skipped:
+            logger.warning(
+                "⚠️ {} необогащённых вакансий в пуле — на них не откликаюсь, "
+                "сначала нужен проход обогащения (✨ в виджете).", skipped,
+            )
+        rows = [r for r in rows if r[8]]
         if not rows:
             return []
-        # Бэкфилл векторов, которых нет (одним батчем).
-        missing = [(r[0], self._vac_text(r[2], r[4])) for r in rows if r[5] is None]
-        computed: dict[str, np.ndarray] = {}
-        if missing:
-            vecs = self._embedder.encode([t for _vid, t in missing])
-            for (vid, _t), v in zip(missing, vecs):
-                self._store.set_embedding(vid, embed.to_blob(v))
-                computed[vid] = v
-        mat = np.array(
-            [computed[r[0]] if r[5] is None else embed.from_blob(r[5]) for r in rows],
-            dtype=np.float32,
-        )
+        mat = np.array([embed.from_blob(r[5]) for r in rows], dtype=np.float32)
         scores = embed.cosine_scores(self._profile_vec(), mat)
         # r[6] — published_at, r[7] — employer (могут быть None у необогащённых/старых).
         # Свежесть кладём последним полем и используем только для сортировки.
