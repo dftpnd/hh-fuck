@@ -50,6 +50,7 @@ async def _build(
         PositiveClassifier(brain),
         settings.profile_name,
         data_dir=settings.db_path.parent,
+        resume_url=bundle.resume_url,
     )
 
     # form_submit: реально отправлять заполненную форму только вне dry-run.

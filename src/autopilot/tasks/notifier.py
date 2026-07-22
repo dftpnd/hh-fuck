@@ -20,12 +20,13 @@ _QUOTE_MAX = 200
 
 class OutcomeNotifier:
     def __init__(self, transport, store: Store, classifier, profile_name: str,
-                 data_dir: Path) -> None:
+                 data_dir: Path, resume_url: str = "") -> None:
         self._tx = transport
         self._store = store
         self._classifier = classifier
         self._profile = profile_name
         self._data_dir = data_dir
+        self._resume_url = (resume_url or "").strip()
 
     async def consider_interview(self, entry, last) -> None:
         """Назначено собеседование (статус ячейки). Пинг один раз на чат."""
@@ -71,5 +72,10 @@ class OutcomeNotifier:
             if len(quote) > _QUOTE_MAX:
                 quote = quote[:_QUOTE_MAX] + "…"
             lines.append(f"«{quote}»")
+        vacancy_url = self._store.application_url(self._profile, entry.title or "")
+        if vacancy_url:
+            lines.append(f"Ссылка на вакансию: {vacancy_url}")
+        if self._resume_url:
+            lines.append(f"Моя анкета: {self._resume_url}")
         lines.append(f"→ {_CHAT_URL.format(id=entry.id)}")
         return "\n".join(lines)

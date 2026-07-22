@@ -84,6 +84,39 @@ def test_positive_trigger_via_llm(tmp_path):
     assert "Позитивный ответ" in tr.sent[0]
 
 
+def test_vacancy_and_resume_links(tmp_path):
+    tr = FakeTransport()
+    store = Store(tmp_path / "db.sqlite")
+    store.record_application(
+        "bulat", "42", "Backend-разработчик",
+        "https://hh.ru/vacancy/42", "applied", None,
+    )
+    n = OutcomeNotifier(
+        tr, store, NoPositive(), "bulat", tmp_path,
+        resume_url="https://hh.ru/resume/abc",
+    )
+    try:
+        asyncio.run(n.consider_message(Entry(status=""), Msg(text="тг @hr_ivan_company")))
+    finally:
+        store.close()
+    assert len(tr.sent) == 1
+    body = tr.sent[0]
+    assert "https://hh.ru/vacancy/42" in body
+    assert "https://hh.ru/resume/abc" in body
+
+
+def test_vacancy_link_omitted_when_no_application(tmp_path):
+    tr = FakeTransport()
+    n, store = _notifier(tmp_path, tr, NoPositive())
+    try:
+        asyncio.run(n.consider_message(Entry(status=""), Msg(text="тг @hr_ivan_company")))
+    finally:
+        store.close()
+    assert len(tr.sent) == 1
+    assert "hh.ru/vacancy/" not in tr.sent[0]
+    assert "анкета" not in tr.sent[0].lower()
+
+
 def test_disabled_toggle_blocks_send(tmp_path):
     from autopilot.notify import set_notifications_enabled
 

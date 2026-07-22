@@ -197,6 +197,16 @@ class Store:
         )
         self._conn.commit()
 
+    def application_url(self, profile: str, title: str) -> str | None:
+        cur = self._conn.execute(
+            "SELECT url FROM applications "
+            "WHERE profile = ? AND title = ? AND url IS NOT NULL AND url != '' "
+            "ORDER BY created_at DESC LIMIT 1",
+            (profile, title),
+        )
+        row = cur.fetchone()
+        return row[0] if row else None
+
     def applied_today(self, profile: str) -> int:
         """Сколько успешных откликов сделано профилем сегодня (для дневного лимита)."""
         cur = self._conn.execute(
