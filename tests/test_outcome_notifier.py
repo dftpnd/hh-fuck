@@ -117,6 +117,26 @@ def test_vacancy_link_omitted_when_no_application(tmp_path):
     assert "анкета" not in tr.sent[0].lower()
 
 
+def test_ping_records_notify_target(tmp_path):
+    class IdTransport:
+        enabled = True
+
+        async def send(self, text):
+            return 12345
+
+    store = Store(tmp_path / "db.sqlite")
+    n = OutcomeNotifier(IdTransport(), store, NoPositive(), "bulat", tmp_path)
+    try:
+        asyncio.run(n.consider_message(Entry(status=""), Msg(text="тг @hr_ivan_company")))
+    finally:
+        store.close()
+    store2 = Store(tmp_path / "db.sqlite")
+    try:
+        assert store2.notify_target(12345) == ("bulat", "555")
+    finally:
+        store2.close()
+
+
 def test_disabled_toggle_blocks_send(tmp_path):
     from autopilot.notify import set_notifications_enabled
 

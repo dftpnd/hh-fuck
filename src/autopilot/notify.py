@@ -24,10 +24,10 @@ class TelegramNotifier:
         """Есть и токен, и адресат — иначе уведомления просто выключены."""
         return bool(self._token and self._chat_id)
 
-    async def send(self, text: str) -> bool:
-        """Отправить сообщение боту. Возвращает True при успехе. Никогда не бросает."""
+    async def send(self, text: str) -> int | None:
+        """Отправить сообщение боту. Возвращает message_id при успехе, иначе None. Не бросает."""
         if not self.enabled:
-            return False
+            return None
         url = f"https://api.telegram.org/bot{self._token}/sendMessage"
         payload = {
             "chat_id": self._chat_id,
@@ -38,12 +38,37 @@ class TelegramNotifier:
             async with httpx.AsyncClient(timeout=_TIMEOUT_S) as client:
                 resp = await client.post(url, json=payload)
             if resp.status_code == 200:
-                return True
+                data = resp.json()
+                if data.get("ok"):
+                    return int(data["result"]["message_id"])
+                logger.warning("Telegram sendMessage ok=false: {}", resp.text[:200])
+                return None
             logger.warning("Telegram sendMessage {}: {}", resp.status_code, resp.text[:200])
-            return False
+            return None
         except Exception:  # noqa: BLE001 — уведомление не должно ронять проход
             logger.exception("Не удалось отправить Telegram-уведомление")
-            return False
+            return None
+
+    async def get_updates(self, offset: int, timeout: int = 0) -> list:
+        if not self.enabled:
+            return []
+        url = f"https://api.telegram.org/bot{self._token}/getUpdates"
+        params = {
+            "offset": int(offset),
+            "timeout": int(timeout),
+            "allowed_updates": '["message"]',
+        }
+        try:
+            async with httpx.AsyncClient(timeout=_TIMEOUT_S + timeout) as client:
+                resp = await client.get(url, params=params)
+            if resp.status_code != 200:
+                logger.warning("Telegram getUpdates {}: {}", resp.status_code, resp.text[:200])
+                return []
+            data = resp.json()
+            return data.get("result", []) if data.get("ok") else []
+        except Exception:  # noqa: BLE001 — опрос не должен ронять проход
+            logger.exception("Не удалось получить обновления Telegram")
+            return []
 
 
 def _flag_path(data_dir: Path) -> Path:

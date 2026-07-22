@@ -11,7 +11,17 @@ from __future__ import annotations
 import hashlib
 import json
 import sqlite3
+from dataclasses import dataclass
 from pathlib import Path
+
+
+@dataclass(slots=True)
+class PendingReply:
+    update_id: int
+    profile: str
+    chat_id: str
+    text: str
+    attempts: int
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS handled_messages (
@@ -61,6 +71,24 @@ CREATE TABLE IF NOT EXISTS queue (
     employer     TEXT,
     enriched     INTEGER NOT NULL DEFAULT 0,
     found_at     TEXT DEFAULT (datetime('now','localtime'))
+);
+CREATE TABLE IF NOT EXISTS notify_targets (
+    tg_message_id INTEGER PRIMARY KEY,
+    profile       TEXT NOT NULL,
+    chat_id       TEXT NOT NULL,
+    created_at    TEXT DEFAULT (datetime('now','localtime'))
+);
+CREATE TABLE IF NOT EXISTS pending_replies (
+    update_id  INTEGER PRIMARY KEY,
+    profile    TEXT NOT NULL,
+    chat_id    TEXT NOT NULL,
+    text       TEXT NOT NULL,
+    attempts   INTEGER NOT NULL DEFAULT 0,
+    created_at TEXT DEFAULT (datetime('now','localtime'))
+);
+CREATE TABLE IF NOT EXISTS tg_state (
+    id     INTEGER PRIMARY KEY CHECK (id = 0),
+    offset INTEGER NOT NULL DEFAULT 0
 );
 """
 
@@ -395,6 +423,68 @@ class Store:
             )
         except OSError:
             pass
+
+    def record_notify_target(self, tg_message_id: int, profile: str, chat_id: str) -> None:
+        self._conn.execute(
+            "INSERT OR REPLACE INTO notify_targets(tg_message_id, profile, chat_id) "
+            "VALUES (?, ?, ?)",
+            (int(tg_message_id), profile, str(chat_id)),
+        )
+        self._conn.commit()
+
+    def notify_target(self, tg_message_id: int) -> tuple[str, str] | None:
+        row = self._conn.execute(
+            "SELECT profile, chat_id FROM notify_targets WHERE tg_message_id = ?",
+            (int(tg_message_id),),
+        ).fetchone()
+        return (row[0], row[1]) if row else None
+
+    def enqueue_reply(self, update_id: int, profile: str, chat_id: str, text: str) -> bool:
+        cur = self._conn.execute(
+            "INSERT OR IGNORE INTO pending_replies(update_id, profile, chat_id, text) "
+            "VALUES (?, ?, ?, ?)",
+            (int(update_id), profile, str(chat_id), text),
+        )
+        self._conn.commit()
+        return cur.rowcount > 0
+
+    def pending_replies(self, profile: str | None = None) -> list[PendingReply]:
+        sql = "SELECT update_id, profile, chat_id, text, attempts FROM pending_replies"
+        params: tuple = ()
+        if profile is not None:
+            sql += " WHERE profile = ?"
+            params = (profile,)
+        sql += " ORDER BY update_id"
+        return [PendingReply(*r) for r in self._conn.execute(sql, params).fetchall()]
+
+    def mark_reply_delivered(self, update_id: int) -> None:
+        self._conn.execute(
+            "DELETE FROM pending_replies WHERE update_id = ?", (int(update_id),)
+        )
+        self._conn.commit()
+
+    def bump_reply_attempts(self, update_id: int) -> int:
+        self._conn.execute(
+            "UPDATE pending_replies SET attempts = attempts + 1 WHERE update_id = ?",
+            (int(update_id),),
+        )
+        self._conn.commit()
+        row = self._conn.execute(
+            "SELECT attempts FROM pending_replies WHERE update_id = ?", (int(update_id),)
+        ).fetchone()
+        return int(row[0]) if row else 0
+
+    def tg_offset(self) -> int:
+        row = self._conn.execute("SELECT offset FROM tg_state WHERE id = 0").fetchone()
+        return int(row[0]) if row else 0
+
+    def set_tg_offset(self, value: int) -> None:
+        self._conn.execute(
+            "INSERT INTO tg_state(id, offset) VALUES (0, ?) "
+            "ON CONFLICT(id) DO UPDATE SET offset = excluded.offset",
+            (int(value),),
+        )
+        self._conn.commit()
 
     def close(self) -> None:
         self._conn.close()

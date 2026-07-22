@@ -54,8 +54,10 @@ class OutcomeNotifier:
         try:
             if self._store.message_seen(key):
                 return
-            if await self._tx.send(self._format(title, entry, last)):
+            message_id = await self._tx.send(self._format(title, entry, last))
+            if message_id:
                 self._store.mark_message(key)
+                self._store.record_notify_target(message_id, self._profile, entry.id)
                 logger.info("🔔 Уведомление ({}) отправлено: {}", event, entry.employer or entry.id)
         except Exception:  # noqa: BLE001 — уведомление не должно ронять проход по чату
             logger.exception("Ошибка отправки уведомления {}", key)

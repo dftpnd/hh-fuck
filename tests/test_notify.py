@@ -15,7 +15,12 @@ def test_disabled_when_no_token_or_chat_id():
 
 def test_send_noop_when_disabled():
     n = TelegramNotifier("", "")
-    assert asyncio.run(n.send("привет")) is False  # не должно пытаться слать в сеть
+    assert asyncio.run(n.send("привет")) is None  # не должно пытаться слать в сеть
+
+
+def test_get_updates_noop_when_disabled():
+    n = TelegramNotifier("", "")
+    assert asyncio.run(n.get_updates(0)) == []
 
 
 def test_toggle_flag_roundtrip(tmp_path):
