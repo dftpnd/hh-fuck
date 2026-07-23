@@ -23,6 +23,24 @@ class PendingReply:
     text: str
     attempts: int
 
+
+def _norm(text: str | None) -> str:
+    return " ".join((text or "").split()).lower()
+
+
+def _clone_key(employer: str | None, title: str | None) -> tuple[str, str] | None:
+    emp = _norm(employer)
+    if not emp:
+        return None
+    return (emp, _norm(title))
+
+
+def _rank_clones(clones: list[tuple], applied: set[str]) -> list[tuple]:
+    return sorted(
+        clones, key=lambda c: (c[0] in applied, c[1] or 0, c[2] or ""), reverse=True
+    )
+
+
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS handled_messages (
     message_id TEXT PRIMARY KEY,
@@ -70,6 +88,7 @@ CREATE TABLE IF NOT EXISTS queue (
     published_at TEXT,
     employer     TEXT,
     enriched     INTEGER NOT NULL DEFAULT 0,
+    unavailable  INTEGER NOT NULL DEFAULT 0,
     found_at     TEXT DEFAULT (datetime('now','localtime'))
 );
 CREATE TABLE IF NOT EXISTS notify_targets (
@@ -100,6 +119,7 @@ class Store:
         self._conn.executescript(_SCHEMA)
         self._migrate()
         self._conn.commit()
+        self._collapse_clones()
 
     def _migrate(self) -> None:
         """Дотянуть старую БД до текущей схемы (общий пул + отклики по профилю)."""
@@ -144,6 +164,70 @@ class Store:
         # (одну и ту же вакансию выкладывают в разных городах). Старые строки — NULL.
         if "employer" not in q_cols:
             self._conn.execute("ALTER TABLE queue ADD COLUMN employer TEXT")
+        # Вакансия недоступна всем (hh отдал 403: снята/в архиве/ограничена). Такую
+        # не обогащаем и не откликаемся — убираем из очереди enrich, но строку
+        # держим, чтобы скан не заводил её заново. Старые строки — 0.
+        if "unavailable" not in q_cols:
+            self._conn.execute(
+                "ALTER TABLE queue ADD COLUMN unavailable INTEGER NOT NULL DEFAULT 0"
+            )
+
+    def _applied_ids(self) -> set[str]:
+        return {
+            r[0] for r in self._conn.execute("SELECT DISTINCT vacancy_id FROM applications")
+        }
+
+    def _clone_group(self, key: tuple[str, str]) -> list[tuple]:
+        return [
+            (vid, enriched, found_at)
+            for vid, employer, title, enriched, found_at in self._conn.execute(
+                "SELECT vacancy_id, employer, title, enriched, found_at FROM queue "
+                "WHERE lower(trim(employer)) = ?",
+                (key[0],),
+            )
+            if _clone_key(employer, title) == key
+        ]
+
+    def _collapse_clones(self) -> None:
+        applied = self._applied_ids()
+        groups: dict[tuple[str, str], list[tuple]] = {}
+        rows = self._conn.execute(
+            "SELECT vacancy_id, employer, title, enriched, found_at FROM queue "
+            "WHERE employer IS NOT NULL AND employer <> ''"
+        )
+        for vid, employer, title, enriched, found_at in rows:
+            key = _clone_key(employer, title)
+            if key is None:
+                continue
+            groups.setdefault(key, []).append((vid, enriched, found_at))
+        drop: list[tuple[str]] = []
+        for clones in groups.values():
+            if len(clones) < 2:
+                continue
+            drop.extend((c[0],) for c in _rank_clones(clones, applied)[1:])
+        if drop:
+            self._conn.executemany("DELETE FROM queue WHERE vacancy_id = ?", drop)
+            self._conn.commit()
+
+    def _collapse_group(self, employer: str, title: str) -> None:
+        key = _clone_key(employer, title)
+        if key is None:
+            return
+        clones = self._clone_group(key)
+        if len(clones) < 2:
+            return
+        drop = [(c[0],) for c in _rank_clones(clones, self._applied_ids())[1:]]
+        self._conn.executemany("DELETE FROM queue WHERE vacancy_id = ?", drop)
+        self._conn.commit()
+
+    def _clone_exists(self, employer: str, title: str) -> bool:
+        key = _clone_key(employer, title)
+        if key is None:
+            return False
+        cur = self._conn.execute(
+            "SELECT title FROM queue WHERE lower(trim(employer)) = ?", (key[0],)
+        )
+        return any(_norm(row[0]) == key[1] for row in cur)
 
     # --- чат (не используется в hh v1) ---
     def message_seen(self, message_id: str) -> bool:
@@ -275,19 +359,21 @@ class Store:
         self, group_name: str, vacancy_id: str, title: str, url: str, body: str,
         embedding: bytes | None = None, employer: str = "",
     ) -> bool:
-        """Положить вакансию в общий пул. False — уже была (дедуп по id).
+        """Положить вакансию в общий пул. False — не клали.
 
         Пул общий на все профили: сканим один раз. embedding — вектор описания для
-        подбора под резюме. Если вакансия уже есть, но без вектора/работодателя —
-        дописываем недостающее.
+        подбора под резюме. Если вакансия уже есть (тот же id), но без вектора/
+        работодателя — дописываем недостающее и возвращаем False.
+
+        Клоны по городам (тот же employer+title, другой vacancy_id) схлопываем: если
+        такой уже в пуле — новый не кладём (False). Иначе не откликались бы дважды и
+        не обогащали каждую копию по отдельности. Без employer схлопывать нечем —
+        такую строку кладём как есть.
         """
-        cur = self._conn.execute(
-            "INSERT OR IGNORE INTO "
-            "queue(vacancy_id, group_name, title, url, body, embedding, employer) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?)",
-            (vacancy_id, group_name, title, url, body, embedding, employer or None),
-        )
-        if cur.rowcount == 0:
+        known = self._conn.execute(
+            "SELECT 1 FROM queue WHERE vacancy_id = ?", (vacancy_id,)
+        ).fetchone()
+        if known is not None:
             if embedding is not None:
                 self._conn.execute(
                     "UPDATE queue SET embedding = ? "
@@ -300,8 +386,18 @@ class Store:
                     "WHERE vacancy_id = ? AND (employer IS NULL OR employer = '')",
                     (employer, vacancy_id),
                 )
+            self._conn.commit()
+            return False
+        if self._clone_exists(employer, title):
+            return False
+        self._conn.execute(
+            "INSERT INTO "
+            "queue(vacancy_id, group_name, title, url, body, embedding, employer) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?)",
+            (vacancy_id, group_name, title, url, body, embedding, employer or None),
+        )
         self._conn.commit()
-        return cur.rowcount > 0
+        return True
 
     def candidates_for(
         self, profile: str, groups: list[str] | None = None
@@ -341,10 +437,17 @@ class Store:
         найденное. limit ограничивает объём одного прохода enrich."""
         cur = self._conn.execute(
             "SELECT vacancy_id, title, url FROM queue "
-            "WHERE enriched = 0 ORDER BY found_at DESC LIMIT ?",
+            "WHERE enriched = 0 AND unavailable = 0 ORDER BY found_at DESC LIMIT ?",
             (max(0, limit),),
         )
         return cur.fetchall()
+
+    def mark_unavailable(self, vacancy_id: str) -> None:
+        """Пометить вакансию недоступной (hh 403): убрать из очереди enrich/откликов."""
+        self._conn.execute(
+            "UPDATE queue SET unavailable = 1 WHERE vacancy_id = ?", (vacancy_id,)
+        )
+        self._conn.commit()
 
     def enrich_row(
         self, vacancy_id: str, body: str, published_at: str | None, embedding: bytes,
@@ -353,22 +456,33 @@ class Store:
         """Записать полное описание + дату публикации + вектор от полного текста; enriched=1.
 
         employer (если распознан) дописываем тоже — это бэкфилл для строк, попавших
-        в пул до появления колонки или без имени компании на карточке."""
+        в пул до появления колонки или без имени компании на карточке. Раз employer
+        теперь известен, схлопываем клонов: карточка выдачи часто без компании, клон
+        проходит enqueue и всплывает как дубль только здесь — лишние копии удаляем."""
         self._conn.execute(
             "UPDATE queue SET body = ?, published_at = ?, embedding = ?, enriched = 1 "
             "WHERE vacancy_id = ?",
             (body, published_at, embedding, vacancy_id),
         )
-        if employer:
-            self._conn.execute(
-                "UPDATE queue SET employer = ? WHERE vacancy_id = ?",
-                (employer, vacancy_id),
-            )
+        if not employer:
+            self._conn.commit()
+            return
+        self._conn.execute(
+            "UPDATE queue SET employer = ? WHERE vacancy_id = ?",
+            (employer, vacancy_id),
+        )
         self._conn.commit()
+        row = self._conn.execute(
+            "SELECT title FROM queue WHERE vacancy_id = ?", (vacancy_id,)
+        ).fetchone()
+        if row is not None:
+            self._collapse_group(employer, row[0])
 
     def unenriched_count(self) -> int:
         """Сколько вакансий пула ещё не обогащены (для статуса/виджета)."""
-        cur = self._conn.execute("SELECT COUNT(*) FROM queue WHERE enriched = 0")
+        cur = self._conn.execute(
+            "SELECT COUNT(*) FROM queue WHERE enriched = 0 AND unavailable = 0"
+        )
         return int(cur.fetchone()[0])
 
     def queue_counts(self) -> dict[str, int]:
@@ -401,25 +515,31 @@ class Store:
     # именно это считаем «обработанными» чатами.
     _CHAT_ACTED = ("answered", "left", "form_done", "form_manual")
 
-    def summary(self, profile: str) -> dict:
-        """Счётчики для виджета по профилю: его отклики и (общие) обработанные чаты."""
+    def summary(self, profile: str, daily_limit: int = 0) -> dict:
+        """Счётчики для виджета по профилю: его отклики и (общие) обработанные чаты.
+
+        daily_limit — порог дневного лимита откликов этого прохода (0 — неизвестен);
+        виджет сверяет его с applied_today, чтобы решить, переключаться ли на другой
+        профиль (см. listings_filter.daily_limit в конфиге)."""
         apps = self.stats(profile)
         chats = self.chat_states()
         now = self._conn.execute("SELECT datetime('now','localtime')").fetchone()[0]
         return {
             "applied_total": apps.get("applied", 0),
             "applied_today": self.applied_today(profile),
+            "daily_limit": daily_limit,
             "chats_total": sum(chats.values()),
             "chats_acted": sum(chats.get(s, 0) for s in self._CHAT_ACTED),
             "chats_answered": chats.get("answered", 0),
             "updated_at": now,
         }
 
-    def write_summary(self, path: Path, profile: str) -> None:
+    def write_summary(self, path: Path, profile: str, daily_limit: int = 0) -> None:
         """Записать сводку профиля в JSON (его читает виджет). Ошибки записи не критичны."""
         try:
             path.write_text(
-                json.dumps(self.summary(profile), ensure_ascii=False), encoding="utf-8"
+                json.dumps(self.summary(profile, daily_limit), ensure_ascii=False),
+                encoding="utf-8",
             )
         except OSError:
             pass

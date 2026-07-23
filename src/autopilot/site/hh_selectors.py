@@ -28,8 +28,19 @@ class Sel:
 
     # --- форма отклика (/applicant/vacancy_response?vacancyId=<id>) ---
     response_url = "https://hh.ru/applicant/vacancy_response?vacancyId={vid}"
-    letter_toggle = "[data-qa='vacancy-response-letter-toggle']"
-    letter_input = "[data-qa='vacancy-response-popup-form-letter-input']"
+    # Тоггл и поле письма: у hh несколько вариантов вёрстки формы (попап/страница,
+    # A/B с ~июля 2026), поэтому селекторы — через запятую, первый видимый выигрывает.
+    letter_toggle = (
+        "[data-qa='vacancy-response-letter-toggle'], "
+        "[data-qa='vacancy-response-letter-toggle-text'], "
+        "button:has-text('сопроводительное'):not(:has-text('без'))"
+    )
+    letter_input = (
+        "[data-qa='vacancy-response-popup-form-letter-input'], "
+        "[data-qa='vacancy-response-letter-input'], "
+        "textarea[data-qa*='letter'], "
+        "textarea[name='letter']"
+    )
     letter_submit = "[data-qa='vacancy-response-submit-popup']"
     relocation_confirm = "[data-qa='relocation-warning-confirm']"
 

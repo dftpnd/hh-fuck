@@ -21,6 +21,7 @@ from ..site.base import (
     DailyLimitReached,
     LikelyRejection,
     Listing,
+    NoCoverLetterField,
     ResponseNeedsQuestions,
     SiteAdapter,
 )
@@ -150,6 +151,10 @@ class ListingHunter:
                 self._store.record_application(
                     self._profile, listing.id, listing.title, listing.url, "skipped", None
                 )
+            except NoCoverLetterField:
+                logger.warning(
+                    "✋ Без сопроводительного не откликаюсь: {}", listing.title
+                )
             except Exception:  # noqa: BLE001 — одна вакансия не должна ронять проход
                 logger.exception("Ошибка на вакансии '{}' — помечаю failed", listing.title)
                 self._store.record_application(
@@ -268,6 +273,13 @@ class ListingHunter:
                 logger.info("⚠️ hh прогнозирует отказ — пропускаю: {}", title)
                 self._store.record_application(
                     self._profile, vid, title, url, "skipped", None
+                )
+            except NoCoverLetterField:
+                # Без письма не откликаемся; не записываем — вакансия остаётся
+                # в пуле и попадёт в следующий проход.
+                logger.warning(
+                    "✋ Без сопроводительного не откликаюсь: «{}» остаётся в пуле.",
+                    title,
                 )
             except PlaywrightError as e:
                 # Браузер/страница закрыты (остановка процесса) — НЕ вина вакансии:

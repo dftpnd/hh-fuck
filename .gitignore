@@ -5,4 +5,6 @@ __pycache__/
 .venv/
 *.egg-info/
 config/config.yaml
+config/profiles/*.yaml
+!config/profiles/*.example.yaml
 .idea/

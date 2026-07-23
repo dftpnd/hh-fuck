@@ -17,6 +17,7 @@ from .base import (
     DailyLimitReached,
     LikelyRejection,
     Listing,
+    NoCoverLetterField,
     ResponseNeedsQuestions,
 )
 from .hh_selectors import Sel, match_option, vacancy_id
@@ -170,22 +171,16 @@ class HhListingsOps:
             logger.info("hh: hh прогнозирует отказ на '{}' — пропускаю", listing.title)
             raise LikelyRejection(listing.title)
 
+        # Работодатель требует ответить на вопросы («Vacancy response: to apply, you
+        # must answer a few questions») — не гадаем ответы через LLM, пропускаем сразу,
+        # не тратя ни письмо, ни отклик.
+        if await self._page.locator(Sel.task_block).count() > 0:
+            logger.info("hh: у '{}' вопросы работодателя — пропускаю", listing.title)
+            raise ResponseNeedsQuestions(listing.title)
+
         # Возможная модалка «другой регион/резюме» — подтверждаем.
         await self._click_if_present(Sel.relocation_confirm, timeout=2000)
-        # Раскрываем поле сопроводительного («Добавить»).
-        await self._click_if_present(Sel.letter_toggle, timeout=3000)
-
-        letter = self._page.locator(Sel.letter_input).first
-        try:
-            await letter.wait_for(state="visible", timeout=5000)
-            await letter.fill(text)
-        except PWTimeout:
-            logger.warning(
-                "hh: поле сопроводительного не появилось для '{}' — отклик без письма",
-                listing.title,
-            )
-
-        await self._fill_questions(listing, answer_question)
+        await self._fill_letter_or_raise(listing, text)
 
         submit = self._page.locator(Sel.letter_submit).first
         await submit.wait_for(state="visible", timeout=5000)
@@ -199,6 +194,43 @@ class HhListingsOps:
 
         await submit.click()
         logger.info("hh: отправлен отклик на '{}'", listing.title)
+
+    async def _fill_letter_or_raise(self, listing: Listing, text: str) -> None:
+        """Раскрыть и заполнить поле сопроводительного. БЕЗ письма отклик не уходит:
+        не нашли поле (сменилась вёрстка, страница не догрузилась) — одна перезагрузка
+        страницы, затем NoCoverLetterField с дампом textarea в лог (для починки селектора).
+        """
+        for attempt in (1, 2):
+            await self._click_if_present(Sel.letter_toggle, timeout=3000)
+            letter = self._page.locator(Sel.letter_input).first
+            try:
+                await letter.wait_for(state="visible", timeout=5000)
+                await letter.fill(text)
+                return
+            except PWTimeout:
+                if attempt == 1:
+                    logger.info(
+                        "hh: поле сопроводительного не появилось для '{}' — "
+                        "перезагружаю страницу", listing.title,
+                    )
+                    await self._page.reload(wait_until="domcontentloaded")
+                    await self._page.wait_for_timeout(600)
+        logger.warning(
+            "hh: поле сопроводительного так и не нашлось для '{}' — отклик НЕ отправлен. "
+            "textarea на странице: {}", listing.title, await self._dump_textareas(),
+        )
+        raise NoCoverLetterField(listing.title)
+
+    async def _dump_textareas(self) -> str:
+        """data-qa/name всех textarea страницы — диагностика для обновления селектора."""
+        try:
+            return await self._page.evaluate(
+                "()=>[...document.querySelectorAll('textarea')].map(t=>"
+                "`${t.dataset.qa||''}|name=${t.name||''}|visible="
+                "${!!(t.offsetWidth||t.offsetHeight)}`).join('; ') || 'нет ни одной'"
+            )
+        except Exception:  # noqa: BLE001
+            return "не удалось прочитать"
 
     async def _already_responded(self) -> bool:
         """На странице отклика видно, что мы уже откликались на эту вакансию."""

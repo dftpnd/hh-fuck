@@ -1,15 +1,16 @@
-"""Обогащение пула БЕЗ браузера: по необогащённым вакансиям тянем полное описание и
-дату публикации HTTP-запросом (см. site.hh_fetch), пересчитываем вектор от полного
-текста и сохраняем в пул (enriched=1).
+"""Обогащение пула: по необогащённым вакансиям тянем полное описание и дату публикации,
+пересчитываем вектор от полного текста и сохраняем в пул (enriched=1).
 
-Отдельно от ListingHunter (тот завязан на браузер/адаптер): обогащению браузер не нужен —
-страница вакансии отдаётся обычным GET. Это тот же вектор, что потом решает подбор под
-резюме в apply_from_queue, только теперь считается от ПОЛНОГО описания, а не карточки.
+Способ добычи HTML вынесен во fetcher (см. site.hh_fetch): страница вакансии hh теперь
+за DDoS-Guard и голым GET не отдаётся, поэтому ходим через persistent-браузер той же
+сессией, что scan/apply (см. BrowserFetcher). Это тот же вектор, что потом решает подбор
+под резюме в apply_from_queue, только теперь считается от ПОЛНОГО описания, а не карточки.
 """
 from __future__ import annotations
 
 import asyncio
 import random
+from typing import Protocol
 
 from loguru import logger
 
@@ -17,8 +18,14 @@ from .. import embed
 from ..config import ListingsFilter
 from ..embed import Embedder
 from ..pause import PauseGate
-from ..site.hh_fetch import HhFetcher
+from ..site.hh_fetch import VacancyUnavailable
 from ..store import Store
+
+MIN_BODY_LEN = 100
+
+
+class VacancyFetcher(Protocol):
+    async def fetch_vacancy(self, vid_or_url: str) -> tuple[str, str, str]: ...
 
 
 def vac_text(title: str, body: str) -> str:
@@ -32,11 +39,14 @@ class PoolEnricher:
         store: Store,
         embedder: Embedder,
         flt: ListingsFilter,
+        *,
+        fetcher: VacancyFetcher,
         pause_gate: PauseGate | None = None,
     ) -> None:
         self._store = store
         self._embedder = embedder
         self._flt = flt
+        self._fetcher = fetcher
         self._pause = pause_gate
 
     async def enrich_pool(self, max_items: int | None = None) -> int:
@@ -51,24 +61,30 @@ class PoolEnricher:
         if not rows:
             logger.info("Пул обогащён: необогащённых вакансий нет.")
             return 0
-        logger.info("Обогащение пула (HTTP, без браузера): {} вакансий.", len(rows))
+        logger.info("Обогащение пула (браузер): {} вакансий.", len(rows))
         done = 0
-        async with HhFetcher() as fetcher:
-            for vid, title, url in rows:
-                if self._pause is not None:
-                    await self._pause.wait_if_paused()
-                body, published, employer = await fetcher.fetch_vacancy(url or vid)
-                if not body:
-                    # Не отдалась/сменилась вёрстка — НЕ помечаем enriched, попробуем позже.
-                    logger.warning("Обогащение: пустое описание '{}' — пропускаю", title)
-                    continue
-                vec = self._embedder.encode_one(vac_text(title, body))
-                self._store.enrich_row(
-                    vid, body, published or None, embed.to_blob(vec), employer
-                )
-                done += 1
-                logger.info("✅ Обогащено ({}): {} · дата {}", done, title, published or "—")
-                await self._pace()
+        for vid, title, url in rows:
+            if self._pause is not None:
+                await self._pause.wait_if_paused()
+            try:
+                body, published, employer = await self._fetcher.fetch_vacancy(url or vid)
+            except VacancyUnavailable:
+                # hh 403: вакансия недоступна всем (снята/архив/ограничена) — помечаем
+                # и убираем из очереди, ретраить бессмысленно.
+                self._store.mark_unavailable(vid)
+                logger.info("Обогащение: '{}' недоступна (403) — помечаю снятой", title)
+                continue
+            if len(body) < MIN_BODY_LEN:
+                # Пусто/обрывок со страницы-заглушки — НЕ помечаем enriched, попробуем позже.
+                logger.warning("Обогащение: пустое описание '{}' — пропускаю", title)
+                continue
+            vec = self._embedder.encode_one(vac_text(title, body))
+            self._store.enrich_row(
+                vid, body, published or None, embed.to_blob(vec), employer
+            )
+            done += 1
+            logger.info("✅ Обогащено ({}): {} · дата {}", done, title, published or "—")
+            await self._pace()
         logger.info(
             "Обогащение завершено: {}/{} за проход. Осталось необогащённых: {}",
             done, len(rows), self._store.unenriched_count(),

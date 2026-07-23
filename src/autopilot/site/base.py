@@ -28,6 +28,11 @@ class LikelyRejection(Exception):
     не отправляем отклик, вакансию помечаем skipped (терминально, в лимит не идёт)."""
 
 
+class NoCoverLetterField(Exception):
+    """Поле сопроводительного не нашлось на форме (сменилась вёрстка/селектор).
+    Отклик БЕЗ письма не отправляем; вакансию не записываем — остаётся в пуле."""
+
+
 @dataclass(slots=True)
 class ChatMessage:
     id: str

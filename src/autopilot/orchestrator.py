@@ -15,6 +15,7 @@ from .notify import TelegramNotifier
 from .pause import PauseGate
 from .reviewer import LetterReviewer
 from .site import ADAPTERS
+from .site.hh_fetch import BrowserFetcher
 from .store import Store
 from .tasks import ActionGuard, ChatResponder, ListingHunter, PoolEnricher
 from .tasks.notifier import OutcomeNotifier
@@ -174,32 +175,52 @@ async def run_scan(
 
 
 async def run_enrich(settings: Settings, bundle: SiteBundle) -> None:
-    """Разовое обогащение пула БЕЗ браузера: HTTP-запросом добираем полное описание +
-    дату публикации + вектор от полного текста, затем выход.
+    """Обогащение пула через браузер: открываем каждую необогащённую вакансию в
+    persistent-сессии (той же, что scan/apply — проходит DDoS-Guard hh), добираем
+    полное описание + дату публикации + вектор от полного текста, затем выход.
 
-    Браузер не нужен — страница вакансии отдаётся обычным GET (см. site.hh_fetch),
-    профиль браузера НЕ занимается (можно параллельно логиниться/сканить в другом окне).
-    Мягкая пауза (SIGUSR1/2) и человеческая задержка между запросами. По завершении
-    процесс выходит сам (кнопка в виджете гаснет); повторное нажатие шлёт SIGTERM и
-    обрывает досрочно. scan.json обновляем до и после — чтобы остаток необогащённых обновился.
+    Браузер нужен, потому что страница вакансии hh теперь за DDoS-Guard и голым GET
+    отдаёт 403 (см. site.hh_fetch.BrowserFetcher). Профиль браузера при обогащении
+    занят — параллельно сканить/логиниться в том же профиле нельзя. Идёт пачками по
+    enrich_max_per_run с человеческой паузой между запросами (см. PoolEnricher._pace),
+    пока необогащённые не закончатся. Мягкая пауза (SIGUSR1/2) и досрочная остановка
+    (SIGTERM — повторное нажатие кнопки в виджете) работают как обычно. scan.json
+    обновляем после каждой пачки — остаток необогащённых в виджете убывает по ходу.
     """
     group_names = [g.name for g in bundle.site.groups()]
     scan_path = settings.db_path.parent / "scan.json"
 
     gate = _install_pause_gate()
     store = Store(settings.db_path)
-    enricher = PoolEnricher(
-        store,
-        Embedder(settings.embed_model, settings.embed_device),
-        bundle.listings_filter,
-        pause_gate=gate,
-    )
-    store.write_scan_status(scan_path, group_names)  # снимок до старта
-    try:
-        await enricher.enrich_pool()
-    finally:
-        store.write_scan_status(scan_path, group_names)  # итог (даже при обрыве)
-        store.close()
+    async with BrowserSession(
+        settings.browser_profile_dir, settings.headless, settings.browser_slow_mo_ms
+    ) as session:
+        enricher = PoolEnricher(
+            store,
+            Embedder(settings.embed_model, settings.embed_device),
+            bundle.listings_filter,
+            fetcher=BrowserFetcher(session.context),
+            pause_gate=gate,
+        )
+        store.write_scan_status(scan_path, group_names)  # снимок до старта
+        try:
+            while store.unenriched_count() > 0:
+                await gate.wait_if_paused()  # не начинать пачку, стоя на паузе
+                before = store.unenriched_count()
+                await enricher.enrich_pool()
+                store.write_scan_status(scan_path, group_names)  # прогресс по пачкам
+                # Очередь не убыла (ни обогащено, ни помечено снятым) — реальный ступор
+                # (блок/сеть), а не мёртвые вакансии. Стоп, чтобы не крутить вхолостую.
+                if store.unenriched_count() >= before:
+                    logger.warning(
+                        "Обогащение: очередь не сдвинулась при {} необогащённых — "
+                        "похоже на блокировку/сеть, останавливаюсь досрочно.",
+                        store.unenriched_count(),
+                    )
+                    break
+        finally:
+            store.write_scan_status(scan_path, group_names)  # итог (даже при обрыве)
+            store.close()
 
 
 def reply_to_hr(settings: Settings, bundle: SiteBundle, hr_text: str) -> str:
@@ -238,7 +259,7 @@ async def run_forever(settings: Settings, bundle: SiteBundle, *, phase: str) -> 
         settings.browser_profile_dir, settings.headless, settings.browser_slow_mo_ms
     ) as session:
         chat, listings, store = await _build(session, settings, bundle, pause_gate=gate)
-        store.write_summary(stats_path, settings.profile_name)  # снимок, чтоб виджет не пустовал
+        store.write_summary(stats_path, settings.profile_name, bundle.listings_filter.daily_limit)  # снимок, чтоб виджет не пустовал
         store.write_scan_status(scan_path, group_names)  # актуализируем счётчики групп
         try:
             if phase == "chat":
@@ -248,7 +269,7 @@ async def run_forever(settings: Settings, bundle: SiteBundle, *, phase: str) -> 
                 while True:
                     await gate.wait_if_paused()  # не начинать проход, стоя на паузе
                     await _safe(chat.run_once)()
-                    store.write_summary(stats_path, settings.profile_name)
+                    store.write_summary(stats_path, settings.profile_name, bundle.listings_filter.daily_limit)
                     await asyncio.sleep(bundle.site.chat_poll_seconds)
             else:  # apply
                 logger.info(
@@ -262,7 +283,7 @@ async def run_forever(settings: Settings, bundle: SiteBundle, *, phase: str) -> 
                         handled = await listings.apply_from_queue() or 0
                     except Exception:  # noqa: BLE001 — проход не должен ронять процесс
                         logger.exception("Ошибка в проходе откликов — продолжаю")
-                    store.write_summary(stats_path, settings.profile_name)
+                    store.write_summary(stats_path, settings.profile_name, bundle.listings_filter.daily_limit)
                     store.write_scan_status(scan_path, group_names)  # очередь уменьшилась
                     gap = _LISTINGS_GAP_S if handled else bundle.site.listings_poll_seconds
                     await asyncio.sleep(gap)

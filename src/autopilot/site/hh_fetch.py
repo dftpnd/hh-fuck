@@ -10,10 +10,12 @@ from __future__ import annotations
 
 import html
 import json
+import random
 import re
 
 import httpx
 from loguru import logger
+from playwright.async_api import BrowserContext, Error as PlaywrightError
 
 from .hh_selectors import Sel, parse_publication_date, vacancy_id
 
@@ -140,3 +142,51 @@ class HhFetcher:
             logger.warning("hh_fetch: {} -> HTTP {}", url, resp.status_code)
             return "", "", ""
         return parse_vacancy_page(resp.text)
+
+
+class VacancyUnavailable(Exception):
+    """Вакансия недоступна всем (403 от hh на странице): снята/в архиве/ограничена.
+
+    Это не транзиентная ошибка и не блок нас — живые вакансии в той же сессии
+    отдаются 200. Ретраить бессмысленно: обогащение помечает такую вакансию
+    unavailable и убирает из очереди."""
+
+    def __init__(self, vid: str) -> None:
+        super().__init__(vid)
+        self.vid = vid
+
+
+class BrowserFetcher:
+    """Чтение вакансии hh через persistent-браузер (той же сессией, что scan/apply).
+
+    hh закрыл страницу вакансии DDoS-Guard'ом — голый GET (HhFetcher) ловит 403.
+    Реальный Chromium с прогретыми __ddg-куками проходит: открываем вакансию в
+    новой вкладке, берём готовый HTML и парсим тем же parse_vacancy_page, что и
+    HTTP-путь, затем вкладку закрываем. HTTP 403 здесь — не блок (живые вакансии
+    в этой же сессии отдаются 200), а недоступная вакансия: кидаем VacancyUnavailable."""
+
+    def __init__(
+        self, context: BrowserContext, read_pause_ms: tuple[int, int] = (300, 900)
+    ) -> None:
+        self._context = context
+        self._read_pause_ms = read_pause_ms
+
+    async def fetch_vacancy(self, vid_or_url: str) -> tuple[str, str, str]:
+        """(описание-текст, дата ISO, имя компании) для вакансии. Пустые строки — если не удалось.
+
+        VacancyUnavailable — если hh вернул 403 (вакансия недоступна всем)."""
+        vid = vid_or_url if str(vid_or_url).isdigit() else vacancy_id(vid_or_url)
+        url = f"https://hh.ru/vacancy/{vid}"
+        page = await self._context.new_page()
+        try:
+            resp = await page.goto(url, wait_until="domcontentloaded", timeout=30000)
+            if resp is not None and resp.status == 403:
+                raise VacancyUnavailable(vid)
+            await page.wait_for_timeout(random.randint(*self._read_pause_ms))
+            raw = await page.content()
+        except PlaywrightError as e:
+            logger.warning("hh_fetch(браузер): {} — {}", url, e)
+            return "", "", ""
+        finally:
+            await page.close()
+        return parse_vacancy_page(raw)
