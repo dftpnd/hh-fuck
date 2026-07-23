@@ -69,11 +69,15 @@ class OutcomeNotifier:
             f"Работодатель: {entry.employer or '—'}",
             f"Вакансия: {entry.title or '—'}",
         ]
+        form_link = None
         if last is not None and last.author != "me" and (last.text or "").strip():
             quote = last.text.strip().replace("\n", " ")
             if len(quote) > _QUOTE_MAX:
                 quote = quote[:_QUOTE_MAX] + "…"
             lines.append(f"«{quote}»")
+            form_link = chat_rules.find_form_link(last.text)
+        if form_link:
+            lines.append(f"📋 Нужно заполнить форму: {form_link}")
         vacancy_url = self._store.application_url(self._profile, entry.title or "")
         if vacancy_url:
             lines.append(f"Ссылка на вакансию: {vacancy_url}")

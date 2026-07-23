@@ -84,6 +84,31 @@ def test_positive_trigger_via_llm(tmp_path):
     assert "Позитивный ответ" in tr.sent[0]
 
 
+def test_form_link_surfaced_in_ping(tmp_path):
+    tr = FakeTransport()
+    n, store = _notifier(tmp_path, tr, YesPositive())
+    try:
+        asyncio.run(n.consider_message(
+            Entry(status=""),
+            Msg(text="Спасибо! Заполните, пожалуйста, анкету: https://forms.yandex.ru/u/abc/"),
+        ))
+    finally:
+        store.close()
+    assert len(tr.sent) == 1
+    assert "📋 Нужно заполнить форму: https://forms.yandex.ru/u/abc/" in tr.sent[0]
+
+
+def test_no_form_line_when_no_form(tmp_path):
+    tr = FakeTransport()
+    n, store = _notifier(tmp_path, tr, YesPositive())
+    try:
+        asyncio.run(n.consider_message(Entry(status=""), Msg(text="Хотим пригласить вас")))
+    finally:
+        store.close()
+    assert len(tr.sent) == 1
+    assert "Нужно заполнить форму" not in tr.sent[0]
+
+
 def test_vacancy_and_resume_links(tmp_path):
     tr = FakeTransport()
     store = Store(tmp_path / "db.sqlite")

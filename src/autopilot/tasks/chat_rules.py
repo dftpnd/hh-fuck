@@ -137,3 +137,30 @@ def find_form_url(messages: list[ChatMessage]) -> str | None:
         if mm:
             found = mm.group(0).rstrip(").,;")
     return found
+
+
+# Ссылка на анкету/форму НЕ-Google (её мы не заполняем — выносим в TG, заполнит человек).
+_KNOWN_FORM_HOST_RE = re.compile(
+    r"https?://\S*?(?:forms\.gle|docs\.google\.com/forms|forms\.yandex|"
+    r"forms\.office\.com|forms\.microsoft\.com|typeform\.com|surveymonkey\.|"
+    r"jotform\.|survio\.|anketolog\.ru|simpoll\.ru|testograf\.ru|webanketa\.com|"
+    r"survey)\S*",
+    re.IGNORECASE,
+)
+_URL_RE = re.compile(r"https?://\S+")
+_FORM_INTENT_MARKERS = ("анкет", "заполнит", "заполни ", "опросник", "google-форм", "гугл-форм")
+_URL_TRAIL = ").,;»\"'"
+
+
+def find_form_link(text: str) -> str | None:
+    """Ссылка на форму/анкету в тексте одного сообщения — для TG-пинга «заполнить вручную».
+    Сначала известные хосты форм; иначе любой URL при явном намёке на анкету в тексте."""
+    t = text or ""
+    known = _KNOWN_FORM_HOST_RE.search(t)
+    if known:
+        return known.group(0).rstrip(_URL_TRAIL)
+    if any(mk in t.lower() for mk in _FORM_INTENT_MARKERS):
+        url = _URL_RE.search(t)
+        if url:
+            return url.group(0).rstrip(_URL_TRAIL)
+    return None

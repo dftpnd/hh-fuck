@@ -35,3 +35,31 @@ def test_positive_keyword_hit_invitation_to_talk():
     assert chat_rules.positive_keyword_hit("Хотели бы с вами связаться и обсудить детали")
     assert chat_rules.positive_keyword_hit("У вас интересное резюме")
     assert not chat_rules.positive_keyword_hit("Уточните ваш опыт работы с Postgres")
+
+
+def test_find_form_link_known_hosts():
+    assert (
+        chat_rules.find_form_link("Заполните, пожалуйста: https://forms.yandex.ru/u/abc123/")
+        == "https://forms.yandex.ru/u/abc123/"
+    )
+    assert (
+        chat_rules.find_form_link("анкета тут https://company.typeform.com/to/Xy9.")
+        == "https://company.typeform.com/to/Xy9"
+    )
+
+
+def test_find_form_link_generic_url_with_intent():
+    assert (
+        chat_rules.find_form_link("Пришлите ответы, заполнить нужно тут: https://acme.ru/apply?id=7")
+        == "https://acme.ru/apply?id=7"
+    )
+    assert (
+        chat_rules.find_form_link("Наша анкета кандидата: https://hr.acme.ru/q")
+        == "https://hr.acme.ru/q"
+    )
+
+
+def test_find_form_link_none_without_intent():
+    assert chat_rules.find_form_link("Посмотрите наш сайт https://acme.ru про компанию") is None
+    assert chat_rules.find_form_link("Расскажите про опыт с React") is None
+    assert chat_rules.find_form_link("") is None
