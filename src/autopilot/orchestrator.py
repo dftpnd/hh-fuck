@@ -11,7 +11,7 @@ from .browser import BrowserSession
 from .config import Settings, SiteBundle
 from .embed import Embedder
 from .llm import QwenBrain
-from .notify import TelegramNotifier
+from .notify import TelegramNotifier, notifications_enabled
 from .pause import PauseGate
 from .reviewer import LetterReviewer
 from .site import ADAPTERS
@@ -192,6 +192,15 @@ async def run_enrich(settings: Settings, bundle: SiteBundle) -> None:
 
     gate = _install_pause_gate()
     store = Store(settings.db_path)
+    notifier = TelegramNotifier(settings.telegram_bot_token, bundle.telegram_chat_id)
+    notify_on = notifications_enabled(settings.db_path.parent)
+
+    async def _ping_captcha() -> None:
+        if notify_on and notifier.enabled:
+            await notifier.send(
+                "🔒 hh-обогащение: капча. Реши её в открытом браузере — жду тебя."
+            )
+
     async with BrowserSession(
         settings.browser_profile_dir, settings.headless, settings.browser_slow_mo_ms
     ) as session:
@@ -199,7 +208,7 @@ async def run_enrich(settings: Settings, bundle: SiteBundle) -> None:
             store,
             Embedder(settings.embed_model, settings.embed_device),
             bundle.listings_filter,
-            fetcher=BrowserFetcher(session.context),
+            fetcher=BrowserFetcher(session.context, on_captcha=_ping_captcha),
             pause_gate=gate,
         )
         store.write_scan_status(scan_path, group_names)  # снимок до старта

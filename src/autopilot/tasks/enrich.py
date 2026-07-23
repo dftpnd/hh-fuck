@@ -69,10 +69,10 @@ class PoolEnricher:
             try:
                 body, published, employer = await self._fetcher.fetch_vacancy(url or vid)
             except VacancyUnavailable:
-                # hh 403: вакансия недоступна всем (снята/архив/ограничена) — помечаем
-                # и убираем из очереди, ретраить бессмысленно.
+                # hh 403/404: вакансия недоступна всем (снята/архив/удалена/ограничена) —
+                # помечаем и убираем из очереди, ретраить бессмысленно.
                 self._store.mark_unavailable(vid)
-                logger.info("Обогащение: '{}' недоступна (403) — помечаю снятой", title)
+                logger.info("Обогащение: '{}' недоступна (403/404) — помечаю снятой", title)
                 continue
             if len(body) < MIN_BODY_LEN:
                 # Пусто/обрывок со страницы-заглушки — НЕ помечаем enriched, попробуем позже.

@@ -12,6 +12,7 @@ import html
 import json
 import random
 import re
+from typing import Awaitable, Callable
 
 import httpx
 from loguru import logger
@@ -145,7 +146,7 @@ class HhFetcher:
 
 
 class VacancyUnavailable(Exception):
-    """Вакансия недоступна всем (403 от hh на странице): снята/в архиве/ограничена.
+    """Вакансия недоступна всем (403/404 от hh на странице): снята/в архиве/удалена/ограничена.
 
     Это не транзиентная ошибка и не блок нас — живые вакансии в той же сессии
     отдаются 200. Ретраить бессмысленно: обогащение помечает такую вакансию
@@ -156,33 +157,59 @@ class VacancyUnavailable(Exception):
         self.vid = vid
 
 
+CAPTCHA_POLL_SECONDS = 3.0
+CAPTCHA_MAX_WAIT_SECONDS = 1800.0
+_CAPTCHA_URL_MARK = "/account/captcha"
+
+
+def _is_captcha(url: str) -> bool:
+    """Капча hh, а не страница вакансии.
+
+    Зафлаганную сессию hh уводит редиректом на служебный роут
+    `hh.ru/account/captcha?backurl=<вакансия>` (title «Confirm that you are not a
+    robot»). Живая вакансия остаётся на `/vacancy/<id>`. Признак — маркер в URL:
+    не зависит от языка/вёрстки, виден сразу после навигации через page.url."""
+    return _CAPTCHA_URL_MARK in (url or "")
+
+
 class BrowserFetcher:
     """Чтение вакансии hh через persistent-браузер (той же сессией, что scan/apply).
 
     hh закрыл страницу вакансии DDoS-Guard'ом — голый GET (HhFetcher) ловит 403.
     Реальный Chromium с прогретыми __ddg-куками проходит: открываем вакансию в
     новой вкладке, берём готовый HTML и парсим тем же parse_vacancy_page, что и
-    HTTP-путь, затем вкладку закрываем. HTTP 403 здесь — не блок (живые вакансии
-    в этой же сессии отдаются 200), а недоступная вакансия: кидаем VacancyUnavailable."""
+    HTTP-путь, затем вкладку закрываем. HTTP 403/404 здесь — не блок (живые вакансии
+    в этой же сессии отдаются 200), а недоступная вакансия: кидаем VacancyUnavailable.
+
+    Если сессию зафлагали и hh увёл на капчу (`/account/captcha`) — вкладку НЕ
+    закрываем и не перескакиваем дальше, а держим её открытой и ждём, пока капчу
+    решат вручную (см. _wait_out_captcha; при первой капче зовём on_captcha —
+    TG-пинг), затем продолжаем той же, уже прогретой, сессией."""
 
     def __init__(
-        self, context: BrowserContext, read_pause_ms: tuple[int, int] = (300, 900)
+        self,
+        context: BrowserContext,
+        read_pause_ms: tuple[int, int] = (300, 900),
+        on_captcha: Callable[[], Awaitable[None]] | None = None,
     ) -> None:
         self._context = context
         self._read_pause_ms = read_pause_ms
+        self._on_captcha = on_captcha
 
     async def fetch_vacancy(self, vid_or_url: str) -> tuple[str, str, str]:
         """(описание-текст, дата ISO, имя компании) для вакансии. Пустые строки — если не удалось.
 
-        VacancyUnavailable — если hh вернул 403 (вакансия недоступна всем)."""
+        VacancyUnavailable — если hh вернул 403/404 (вакансия недоступна всем)."""
         vid = vid_or_url if str(vid_or_url).isdigit() else vacancy_id(vid_or_url)
         url = f"https://hh.ru/vacancy/{vid}"
         page = await self._context.new_page()
         try:
             resp = await page.goto(url, wait_until="domcontentloaded", timeout=30000)
-            if resp is not None and resp.status == 403:
+            if resp is not None and resp.status in (403, 404):
                 raise VacancyUnavailable(vid)
             await page.wait_for_timeout(random.randint(*self._read_pause_ms))
+            if _is_captcha(page.url):
+                await self._wait_out_captcha(page)
             raw = await page.content()
         except PlaywrightError as e:
             logger.warning("hh_fetch(браузер): {} — {}", url, e)
@@ -190,3 +217,25 @@ class BrowserFetcher:
         finally:
             await page.close()
         return parse_vacancy_page(raw)
+
+    async def _wait_out_captcha(self, page) -> None:
+        """Держать вкладку с капчей открытой и ждать, пока её решат вручную.
+
+        Пока `page.url` на `/account/captcha` — капча не решена. После решения hh сам
+        редиректит по backurl обратно на вакансию, `page.url` уходит с роута капчи —
+        это сигнал «решено». Опрашиваем url, не перезагружая (перезагрузка сбросила
+        бы решённую капчу). Таймаут-предохранитель, чтобы не висеть вечно."""
+        logger.warning("🔒 hh показал капчу — реши её в открытой вкладке, жду тебя…")
+        if self._on_captcha is not None:
+            await self._on_captcha()
+        waited = 0.0
+        while waited < CAPTCHA_MAX_WAIT_SECONDS:
+            await page.wait_for_timeout(int(CAPTCHA_POLL_SECONDS * 1000))
+            waited += CAPTCHA_POLL_SECONDS
+            if not _is_captcha(page.url):
+                logger.info("✅ Капча пройдена — продолжаю обогащение")
+                await page.wait_for_load_state("domcontentloaded")
+                return
+        logger.warning(
+            "Капча не решена за {:.0f}с — пропускаю вакансию", CAPTCHA_MAX_WAIT_SECONDS
+        )
