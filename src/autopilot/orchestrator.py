@@ -167,22 +167,18 @@ async def run_scan(
                 f"Неизвестная группа {group_name!r}. Доступны: {', '.join(all_names) or '—'}"
             )
         targets = [by_name[group_name]]
-    scan_path = settings.db_path.parent / "scan.json"
 
     gate = _install_pause_gate()
     async with BrowserSession(
         settings.browser_profile_dir, settings.headless, settings.browser_slow_mo_ms
     ) as session:
         _chat, listings, store = await _build(session, settings, bundle, pause_gate=gate)
-        store.write_scan_status(scan_path, all_names)  # снимок до старта
         try:
             for group in targets:
                 await gate.wait_if_paused()  # не начинать группу, стоя на паузе
                 logger.info("Скан группы «{}» запущен.", group.name)
                 await listings.scan_group(group)
-                store.write_scan_status(scan_path, all_names)  # после каждой группы
         finally:
-            store.write_scan_status(scan_path, all_names)  # итог (даже при обрыве)
             store.close()
 
 
@@ -199,9 +195,6 @@ async def run_enrich(settings: Settings, bundle: SiteBundle) -> None:
     (SIGTERM — повторное нажатие кнопки в виджете) работают как обычно. scan.json
     обновляем после каждой пачки — остаток необогащённых в виджете убывает по ходу.
     """
-    group_names = [g.name for g in bundle.site.groups()]
-    scan_path = settings.db_path.parent / "scan.json"
-
     gate = _install_pause_gate()
     store = Store(settings.db_path)
     notifier = TelegramNotifier(settings.telegram_bot_token, bundle.telegram_chat_id)
@@ -225,13 +218,11 @@ async def run_enrich(settings: Settings, bundle: SiteBundle) -> None:
             fetcher=BrowserFetcher(session.context, on_captcha=_ping_captcha),
             pause_gate=gate,
         )
-        store.write_scan_status(scan_path, group_names)  # снимок до старта
         try:
             while store.unenriched_count(settings.profile_name) > 0:
                 await gate.wait_if_paused()  # не начинать пачку, стоя на паузе
                 before = store.unenriched_count(settings.profile_name)
                 await enricher.enrich_pool()
-                store.write_scan_status(scan_path, group_names)  # прогресс по пачкам
                 # Очередь не убыла (ни обогащено, ни помечено снятым) — реальный ступор
                 # (блок/сеть), а не мёртвые вакансии. Стоп, чтобы не крутить вхолостую.
                 if store.unenriched_count(settings.profile_name) >= before:
@@ -242,7 +233,6 @@ async def run_enrich(settings: Settings, bundle: SiteBundle) -> None:
                     )
                     break
         finally:
-            store.write_scan_status(scan_path, group_names)  # итог (даже при обрыве)
             store.close()
 
 
@@ -272,18 +262,10 @@ async def run_forever(settings: Settings, bundle: SiteBundle, *, phase: str) -> 
 
     gate = _install_pause_gate()
 
-    # Сводки кладём рядом с БД — их читает виджет здоровья (блок «Автопилот»):
-    # stats-<profile>.json — отклики профиля (у каждого свои), scan.json — общий пул.
-    stats_path = settings.db_path.parent / f"stats-{settings.profile_name}.json"
-    scan_path = settings.db_path.parent / "scan.json"
-    group_names = [g.name for g in bundle.site.groups()]
-
     async with BrowserSession(
         settings.browser_profile_dir, settings.headless, settings.browser_slow_mo_ms
     ) as session:
         chat, listings, store = await _build(session, settings, bundle, pause_gate=gate)
-        store.write_summary(stats_path, settings.profile_name, bundle.listings_filter.daily_limit)  # снимок, чтоб виджет не пустовал
-        store.write_scan_status(scan_path, group_names)  # актуализируем счётчики групп
         try:
             if phase == "chat":
                 if bundle.site.chat_cleanup_on_start:
@@ -292,7 +274,6 @@ async def run_forever(settings: Settings, bundle: SiteBundle, *, phase: str) -> 
                 while True:
                     await gate.wait_if_paused()  # не начинать проход, стоя на паузе
                     await _safe(chat.run_once)()
-                    store.write_summary(stats_path, settings.profile_name, bundle.listings_filter.daily_limit)
                     await asyncio.sleep(bundle.site.chat_poll_seconds)
             else:  # apply
                 logger.info(
@@ -306,8 +287,6 @@ async def run_forever(settings: Settings, bundle: SiteBundle, *, phase: str) -> 
                         handled = await listings.apply_from_queue() or 0
                     except Exception:  # noqa: BLE001 — проход не должен ронять процесс
                         logger.exception("Ошибка в проходе откликов — продолжаю")
-                    store.write_summary(stats_path, settings.profile_name, bundle.listings_filter.daily_limit)
-                    store.write_scan_status(scan_path, group_names)  # очередь уменьшилась
                     gap = _LISTINGS_GAP_S if handled else bundle.site.listings_poll_seconds
                     await asyncio.sleep(gap)
         finally:

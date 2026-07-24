@@ -606,58 +606,6 @@ class Store:
             "updated_at": now,
         }
 
-    def write_scan_status(self, path: Path, group_names: list[str]) -> None:
-        """Записать per-group счётчики очереди в scan.json (его читает виджет).
-
-        group_names — все группы из конфига в исходном порядке (чтобы виджет
-        отрисовал кнопку на каждую, даже с нулём). Ошибки записи не критичны.
-        """
-        counts = self.queue_counts()
-        now = self._conn.execute("SELECT datetime('now','localtime')").fetchone()[0]
-        payload = {
-            "groups": [{"name": g, "pending": counts.get(g, 0)} for g in group_names],
-            # Остаток необогащённых вакансий пула (для кнопки enrich в виджете).
-            "unenriched": self.unenriched_count(),
-            "updated_at": now,
-        }
-        try:
-            path.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
-        except OSError:
-            pass
-
-    # Состояния чата, в которых мы что-то сделали (ответили/вышли/заполнили форму) —
-    # именно это считаем «обработанными» чатами.
-    _CHAT_ACTED = ("answered", "left", "form_done", "form_manual")
-
-    def summary(self, profile: str, daily_limit: int = 0) -> dict:
-        """Счётчики для виджета по профилю: его отклики и (общие) обработанные чаты.
-
-        daily_limit — порог дневного лимита откликов этого прохода (0 — неизвестен);
-        виджет сверяет его с applied_today, чтобы решить, переключаться ли на другой
-        профиль (см. listings_filter.daily_limit в конфиге)."""
-        apps = self.stats(profile)
-        chats = self.chat_states()
-        now = self._conn.execute("SELECT datetime('now','localtime')").fetchone()[0]
-        return {
-            "applied_total": apps.get("applied", 0),
-            "applied_today": self.applied_today(profile),
-            "daily_limit": daily_limit,
-            "chats_total": sum(chats.values()),
-            "chats_acted": sum(chats.get(s, 0) for s in self._CHAT_ACTED),
-            "chats_answered": chats.get("answered", 0),
-            "updated_at": now,
-        }
-
-    def write_summary(self, path: Path, profile: str, daily_limit: int = 0) -> None:
-        """Записать сводку профиля в JSON (его читает виджет). Ошибки записи не критичны."""
-        try:
-            path.write_text(
-                json.dumps(self.summary(profile, daily_limit), ensure_ascii=False),
-                encoding="utf-8",
-            )
-        except OSError:
-            pass
-
     def record_notify_target(self, tg_message_id: int, profile: str, chat_id: str) -> None:
         self._conn.execute(
             "INSERT OR REPLACE INTO notify_targets(tg_message_id, profile, chat_id) "

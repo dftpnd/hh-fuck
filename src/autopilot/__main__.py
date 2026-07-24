@@ -61,9 +61,7 @@ def _apply_profile(settings: Settings, profile: str | None) -> Path | None:
         settings.browser_profile_dir = (
             settings.db_path.parent / "profiles" / name / "browser-profile"
         )
-        overlay = settings.config_path.parent / "profiles" / f"{name}.yaml"
-    else:
-        overlay = None
+    overlay = settings.config_path.parent / "profiles" / f"{name}.yaml"
     logger.info("Профиль {}: браузер {}", name, settings.browser_profile_dir)
     return overlay
 
