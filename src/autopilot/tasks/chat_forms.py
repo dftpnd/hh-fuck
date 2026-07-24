@@ -27,7 +27,7 @@ _DEFAULT_FACTS = (
 class FormHandler:
     def __init__(
         self, adapter: SiteAdapter, brain: QwenBrain, store: Store, prompts: Prompts,
-        form_submit: bool, cv_path=None, facts: str = "",
+        form_submit: bool, cv_path=None, facts: str = "", profile: str = "fullstack",
     ) -> None:
         self._adapter = adapter
         self._brain = brain
@@ -36,6 +36,7 @@ class FormHandler:
         self._form_submit = form_submit
         self._cv_path = cv_path
         self._facts = facts or _DEFAULT_FACTS  # личные факты — из конфига form_facts
+        self._profile = profile
 
     async def handle(self, chat_id: str, form_url: str) -> str:
         """Заполнить (и, если разрешено, отправить) форму. Один раз на чат. Возвращает
@@ -54,6 +55,7 @@ class FormHandler:
                 "📝 Форма в чате {}: {} (полей {})", chat_id, status, (res or {}).get("filled", 0)
             )
             if status == "submitted":  # реально отправлена — отписываемся в чат
+                self._store.log_event(self._profile, "form_filled")
                 await self._notify_filled(chat_id)
             return "form_done"
         if status in ("needs_file", "submit_unconfirmed"):

@@ -64,6 +64,7 @@ class ChatResponder:
         form_facts: str = "",
         pause_gate: PauseGate | None = None,
         notifier=None,
+        profile: str = "fullstack",
     ) -> None:
         self._adapter = adapter
         self._store = store
@@ -71,9 +72,11 @@ class ChatResponder:
         self._notify = notifier
         self._rejection = RejectionClassifier(brain)
         self._dialog = DialogResponder(
-            adapter, brain, store, guard, prompts, self._rejection, self._pause
+            adapter, brain, store, guard, prompts, self._rejection, self._pause, profile
         )
-        self._forms = FormHandler(adapter, brain, store, prompts, form_submit, cv_path, form_facts)
+        self._forms = FormHandler(
+            adapter, brain, store, prompts, form_submit, cv_path, form_facts, profile
+        )
         self._cleaner = ChatCleaner(adapter)
 
     async def cleanup_stale(self, dry_run: bool = False) -> list:

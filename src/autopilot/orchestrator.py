@@ -39,6 +39,7 @@ async def _build(
     data_dir = settings.db_path.parent
 
     async def ping_captcha() -> None:
+        store.log_event(settings.profile_name, "captcha")
         if transport.enabled and notifications_enabled(data_dir):
             await transport.send(
                 f"🔒 [{settings.profile_name}] hh: капча в откликах. "
@@ -69,6 +70,7 @@ async def _build(
         adapter, brain, store, guard, bundle.prompts,
         form_submit=not settings.dry_run, cv_path=settings.cv_path,
         form_facts=bundle.form_facts, pause_gate=pause_gate, notifier=notifier,
+        profile=settings.profile_name,
     )
     # Allow-list групп профиля: сверяем с реальными группами конфига и громко предупреждаем
     # о неизвестных именах (опечатка в оверлее → профиль молча не берёт ничего).
@@ -206,6 +208,7 @@ async def run_enrich(settings: Settings, bundle: SiteBundle) -> None:
     notify_on = notifications_enabled(settings.db_path.parent)
 
     async def _ping_captcha() -> None:
+        store.log_event(settings.profile_name, "captcha")
         if notify_on and notifier.enabled:
             await notifier.send(
                 "🔒 hh-обогащение: капча. Реши её в открытом браузере — жду тебя."

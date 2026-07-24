@@ -32,7 +32,7 @@ class DialogResponder:
     def __init__(
         self, adapter: SiteAdapter, brain: QwenBrain, store: Store,
         guard: ActionGuard, prompts: Prompts, rejection: RejectionClassifier,
-        pause_gate: PauseGate | None = None,
+        pause_gate: PauseGate | None = None, profile: str = "fullstack",
     ) -> None:
         self._adapter = adapter
         self._brain = brain
@@ -41,6 +41,7 @@ class DialogResponder:
         self._prompts = prompts
         self._rejection = rejection
         self._pause = pause_gate
+        self._profile = profile
 
     async def respond(self, chat_id: str, messages: list[ChatMessage]) -> bool:
         """Провести переписку: отвечать, пока бот задаёт новые вопросы. True — если
@@ -56,6 +57,7 @@ class DialogResponder:
             if not await self._answer_once(chat_id, messages, last):
                 break
             answered_any = True
+            self._store.log_event(self._profile, "reply")
             self._store.mark_message(last.id)
             new_msgs = await self._wait_employer_message(chat_id, seen_ids)
             if not new_msgs:

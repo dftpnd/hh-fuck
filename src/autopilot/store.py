@@ -481,6 +481,7 @@ class Store:
             (profile, vacancy_id),
         )
         self._conn.commit()
+        self.log_event(profile, "expired")
 
     def enrich_row(
         self, profile: str, vacancy_id: str, body: str, published_at: str | None,

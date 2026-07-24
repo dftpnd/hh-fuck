@@ -66,6 +66,7 @@ class PoolEnricher:
                 body, published, employer = await self._fetcher.fetch_vacancy(url or vid)
             except VacancyUnavailable:
                 self._store.mark_unavailable(self._profile, vid)
+                self._store.log_event(self._profile, "http_403")
                 logger.info("Обогащение: '{}' недоступна (403/404) — помечаю снятой", title)
                 continue
             if len(body) < MIN_BODY_LEN:

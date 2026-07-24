@@ -405,6 +405,7 @@ class ListingHunter:
         self._store.record_application(
             self._profile, listing.id, listing.title, listing.url, "applied", letter
         )
+        self._store.log_event(self._profile, "applied")
         logger.info("✅ Откликнулся: {} — {}", listing.title, listing.url)
         return True
 

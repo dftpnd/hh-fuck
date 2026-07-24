@@ -18,6 +18,14 @@ def test_log_and_count(tmp_path):
     store.close()
 
 
+def test_mark_unavailable_logs_expired(tmp_path):
+    store = Store(tmp_path / "autopilot.db")
+    store.enqueue("back", "Backend Go", "a", "Go dev", "u", "body")
+    store.mark_unavailable("back", "a")
+    assert store.count_events("back", None)["expired"]["total"] == 1
+    store.close()
+
+
 def test_top_snapshot_roundtrip(tmp_path):
     store = Store(tmp_path / "autopilot.db")
     store.set_top("back", ["Go dev", "Rust dev"])
