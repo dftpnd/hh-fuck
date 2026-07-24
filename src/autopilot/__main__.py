@@ -30,17 +30,8 @@ from pathlib import Path
 
 from loguru import logger
 
-from .browser import BrowserSession
 from .config import Settings, load_site_bundle
 from .logging_setup import setup_logging
-from .orchestrator import (
-    reply_to_hr,
-    run_cleanup,
-    run_enrich,
-    run_forever,
-    run_once,
-    run_scan,
-)
 from .store import Store
 
 
@@ -67,6 +58,7 @@ def _apply_profile(settings: Settings, profile: str | None) -> Path | None:
 
 
 async def _login(settings: Settings, url: str) -> None:
+    from .browser import BrowserSession
     # headless принудительно выключаем: логинимся руками
     async with BrowserSession(
         settings.browser_profile_dir, headless=False, slow_mo_ms=settings.browser_slow_mo_ms
@@ -161,6 +153,7 @@ def main() -> None:
     if args.command == "reply-hr":
         # Черновик ответа рекрутёру: текст HR приходит в stdin, готовый ответ — в stdout
         # (его виджет кладёт в буфер обмена). Логи идут в stderr, stdout остаётся чистым.
+        from .orchestrator import reply_to_hr
         hr_text = sys.stdin.read().strip()
         if not hr_text:
             print("пустой ввод: нет текста HR в stdin", file=sys.stderr)
@@ -168,8 +161,10 @@ def main() -> None:
         print(reply_to_hr(settings, bundle, hr_text))
         return
     if args.command == "once":
+        from .orchestrator import run_once
         asyncio.run(run_once(settings, bundle))
     elif args.command == "cleanup":
+        from .orchestrator import run_cleanup
         asyncio.run(run_cleanup(settings, bundle, dry_run=args.dry))
     elif args.command == "summary":
         import json as _json
@@ -186,6 +181,7 @@ def main() -> None:
         print(_json.dumps(payload, ensure_ascii=False))
         return
     else:  # run — ровно одна фаза (одно окно), запускается вручную
+        from .orchestrator import run_enrich, run_forever, run_scan
         chosen = [p for p, on in (("chat", args.chat), ("apply", args.apply),
                                   ("scan", args.scan), ("enrich", args.enrich)) if on]
         if len(chosen) != 1:
