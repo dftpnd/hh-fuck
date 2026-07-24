@@ -151,8 +151,26 @@ class Store:
                 """
             )
         q_pk = self._conn.execute("PRAGMA table_info(queue)").fetchall()
-        q_has_profile = any(r[1] == "profile" for r in q_pk)
+        old_queue_cols = {r[1] for r in q_pk}
+        q_has_profile = "profile" in old_queue_cols
         if q_pk and not q_has_profile:
+            def src(col: str, default: str) -> str:
+                return col if col in old_queue_cols else default
+
+            select_list = ", ".join([
+                "'fullstack'",
+                "vacancy_id",
+                "group_name",
+                "title",
+                "url",
+                "body",
+                src("embedding", "NULL"),
+                src("published_at", "NULL"),
+                src("employer", "NULL"),
+                src("enriched", "0"),
+                src("unavailable", "0"),
+                src("found_at", "datetime('now','localtime')"),
+            ])
             self._conn.executescript(
                 """
                 CREATE TABLE queue_new (
@@ -166,15 +184,16 @@ class Store:
                     found_at     TEXT DEFAULT (datetime('now','localtime')),
                     PRIMARY KEY (profile, vacancy_id)
                 );
-                INSERT INTO queue_new
-                    (profile, vacancy_id, group_name, title, url, body, embedding,
-                     published_at, employer, enriched, unavailable, found_at)
-                    SELECT 'fullstack', vacancy_id, group_name, title, url, body, embedding,
-                           published_at, employer, enriched, unavailable, found_at
-                    FROM queue;
-                DROP TABLE queue;
-                ALTER TABLE queue_new RENAME TO queue;
                 """
+            )
+            self._conn.execute(
+                "INSERT INTO queue_new "
+                "(profile, vacancy_id, group_name, title, url, body, embedding, "
+                "published_at, employer, enriched, unavailable, found_at) "
+                f"SELECT {select_list} FROM queue"
+            )
+            self._conn.executescript(
+                "DROP TABLE queue; ALTER TABLE queue_new RENAME TO queue;"
             )
         q_cols = {r[1] for r in self._conn.execute("PRAGMA table_info(queue)")}
         if "embedding" not in q_cols:
