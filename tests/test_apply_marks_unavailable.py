@@ -29,10 +29,10 @@ def _hunter(store):
 
 def test_apply_marks_unavailable_and_continues(tmp_path):
     store = Store(tmp_path / "t.db")
-    store.enqueue("Rust", "1", "Первая", "u1", "rust", _vec())
-    store.enqueue("Rust", "2", "Вторая", "u2", "rust", _vec())
-    store.enrich_row("1", "полное описание один", "2026-07-01", _vec())
-    store.enrich_row("2", "полное описание два", "2026-07-02", _vec())
+    store.enqueue("p", "Rust", "1", "Первая", "u1", "rust", _vec())
+    store.enqueue("p", "Rust", "2", "Вторая", "u2", "rust", _vec())
+    store.enrich_row("p", "1", "полное описание один", "2026-07-01", _vec())
+    store.enrich_row("p", "2", "полное описание два", "2026-07-02", _vec())
 
     hunter = _hunter(store)
     seen = []

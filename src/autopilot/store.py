@@ -219,24 +219,25 @@ class Store:
                 "ALTER TABLE queue ADD COLUMN unavailable INTEGER NOT NULL DEFAULT 0"
             )
 
-    def _applied_ids(self) -> set[str]:
+    def _applied_ids(self, profile: str) -> set[str]:
         return {
-            r[0] for r in self._conn.execute("SELECT DISTINCT vacancy_id FROM applications")
+            r[0] for r in self._conn.execute(
+                "SELECT DISTINCT vacancy_id FROM applications WHERE profile = ?", (profile,)
+            )
         }
 
-    def _clone_group(self, key: tuple[str, str]) -> list[tuple]:
+    def _clone_group(self, profile: str, key: tuple[str, str]) -> list[tuple]:
         return [
             (vid, enriched, found_at)
             for vid, employer, title, enriched, found_at in self._conn.execute(
                 "SELECT vacancy_id, employer, title, enriched, found_at FROM queue "
-                "WHERE lower(trim(employer)) = ?",
-                (key[0],),
+                "WHERE profile = ? AND lower(trim(employer)) = ?",
+                (profile, key[0]),
             )
             if _clone_key(employer, title) == key
         ]
 
     def _collapse_clones(self) -> None:
-        applied = self._applied_ids()
         groups: dict[tuple[str, str, str], list[tuple]] = {}
         rows = self._conn.execute(
             "SELECT profile, vacancy_id, employer, title, enriched, found_at FROM queue "
@@ -248,9 +249,11 @@ class Store:
                 continue
             groups.setdefault((profile, key[0], key[1]), []).append((vid, enriched, found_at))
         drop: list[tuple[str, str]] = []
+        applied_cache: dict[str, set[str]] = {}
         for (profile, *_), clones in groups.items():
             if len(clones) < 2:
                 continue
+            applied = applied_cache.setdefault(profile, self._applied_ids(profile))
             drop.extend((profile, c[0]) for c in _rank_clones(clones, applied)[1:])
         if drop:
             self._conn.executemany(
@@ -258,15 +261,17 @@ class Store:
             )
             self._conn.commit()
 
-    def _collapse_group(self, employer: str, title: str) -> None:
+    def _collapse_group(self, profile: str, employer: str, title: str) -> None:
         key = _clone_key(employer, title)
         if key is None:
             return
-        clones = self._clone_group(key)
+        clones = self._clone_group(profile, key)
         if len(clones) < 2:
             return
-        drop = [(c[0],) for c in _rank_clones(clones, self._applied_ids())[1:]]
-        self._conn.executemany("DELETE FROM queue WHERE vacancy_id = ?", drop)
+        drop = [(profile, c[0]) for c in _rank_clones(clones, self._applied_ids(profile))[1:]]
+        self._conn.executemany(
+            "DELETE FROM queue WHERE profile = ? AND vacancy_id = ?", drop
+        )
         self._conn.commit()
 
     def _clone_exists(self, profile: str, employer: str, title: str) -> bool:
@@ -438,98 +443,69 @@ class Store:
         self._conn.commit()
         return True
 
-    def candidates_for(
-        self, profile: str, groups: list[str] | None = None
-    ) -> list[tuple]:
-        """Вакансии пула, на которые ЭТОТ профиль ещё не откликался.
-
-        groups — allow-list групп поиска этого профиля: пул общий на все группы, но
-        профиль берёт только вакансии своих (иначе фулстак ранжировал бы и чужие
-        Backend Go / Rust и откликался на них). None или пустой список — все группы
-        (обратная совместимость: профиль без allow-list видит весь пул).
-
-        Недоступные вакансии (unavailable = 1) в пул не попадают.
-
-        Строки: (vacancy_id, group_name, title, url, body, embedding, published_at,
-        employer, enriched). published_at (ISO или None) — для тай-брейка по свежести
-        при близких score; employer (или None) — для правила «компании — один отклик
-        в день»; enriched (0/1) — на необогащённые отклик запрещён."""
-        sql = (
+    def candidates_for(self, profile: str) -> list[tuple]:
+        cur = self._conn.execute(
             "SELECT q.vacancy_id, q.group_name, q.title, q.url, q.body, q.embedding, "
             "       q.published_at, q.employer, q.enriched "
-            "FROM queue q WHERE NOT EXISTS ("
+            "FROM queue q WHERE q.profile = ? AND q.unavailable = 0 AND NOT EXISTS ("
             "  SELECT 1 FROM applications a "
             "  WHERE a.vacancy_id = q.vacancy_id AND a.profile = ?"
-            ") AND q.unavailable = 0"
+            ")",
+            (profile, profile),
         )
-        params: list = [profile]
-        if groups:
-            placeholders = ",".join("?" for _ in groups)
-            sql += f" AND q.group_name IN ({placeholders})"
-            params.extend(groups)
-        cur = self._conn.execute(sql, params)
         return cur.fetchall()
 
-    # --- обогащение пула (enrich): полное описание + дата публикации + вектор ---
-    def candidates_to_enrich(self, limit: int) -> list[tuple]:
-        """Строки пула, ещё не обогащённые (enriched=0): (vacancy_id, title, url).
-
-        Свежие сверху (по found_at убыв.) — обогащаем в первую очередь недавно
-        найденное. limit ограничивает объём одного прохода enrich."""
+    def candidates_to_enrich(self, profile: str, limit: int) -> list[tuple]:
         cur = self._conn.execute(
             "SELECT vacancy_id, title, url FROM queue "
-            "WHERE enriched = 0 AND unavailable = 0 ORDER BY found_at DESC LIMIT ?",
-            (max(0, limit),),
+            "WHERE profile = ? AND enriched = 0 AND unavailable = 0 "
+            "ORDER BY found_at DESC LIMIT ?",
+            (profile, max(0, limit)),
         )
         return cur.fetchall()
 
-    def mark_unavailable(self, vacancy_id: str) -> None:
-        """Пометить вакансию недоступной для отклика (enrich 403/404 или apply forceQuickResponse): убрать из очереди enrich/откликов."""
+    def mark_unavailable(self, profile: str, vacancy_id: str) -> None:
         self._conn.execute(
-            "UPDATE queue SET unavailable = 1 WHERE vacancy_id = ?", (vacancy_id,)
+            "UPDATE queue SET unavailable = 1 WHERE profile = ? AND vacancy_id = ?",
+            (profile, vacancy_id),
         )
         self._conn.commit()
 
     def enrich_row(
-        self, vacancy_id: str, body: str, published_at: str | None, embedding: bytes,
-        employer: str = "",
+        self, profile: str, vacancy_id: str, body: str, published_at: str | None,
+        embedding: bytes, employer: str = "",
     ) -> None:
-        """Записать полное описание + дату публикации + вектор от полного текста; enriched=1.
-
-        employer (если распознан) дописываем тоже — это бэкфилл для строк, попавших
-        в пул до появления колонки или без имени компании на карточке. Раз employer
-        теперь известен, схлопываем клонов: карточка выдачи часто без компании, клон
-        проходит enqueue и всплывает как дубль только здесь — лишние копии удаляем."""
         self._conn.execute(
             "UPDATE queue SET body = ?, published_at = ?, embedding = ?, enriched = 1 "
-            "WHERE vacancy_id = ?",
-            (body, published_at, embedding, vacancy_id),
+            "WHERE profile = ? AND vacancy_id = ?",
+            (body, published_at, embedding, profile, vacancy_id),
         )
         if not employer:
             self._conn.commit()
             return
         self._conn.execute(
-            "UPDATE queue SET employer = ? WHERE vacancy_id = ?",
-            (employer, vacancy_id),
+            "UPDATE queue SET employer = ? WHERE profile = ? AND vacancy_id = ?",
+            (employer, profile, vacancy_id),
         )
         self._conn.commit()
         row = self._conn.execute(
-            "SELECT title FROM queue WHERE vacancy_id = ?", (vacancy_id,)
+            "SELECT title FROM queue WHERE profile = ? AND vacancy_id = ?",
+            (profile, vacancy_id),
         ).fetchone()
         if row is not None:
-            self._collapse_group(employer, row[0])
+            self._collapse_group(profile, employer, row[0])
 
-    def unenriched_count(self) -> int:
-        """Сколько вакансий пула ещё не обогащены (для статуса/виджета)."""
+    def unenriched_count(self, profile: str) -> int:
         cur = self._conn.execute(
-            "SELECT COUNT(*) FROM queue WHERE enriched = 0 AND unavailable = 0"
+            "SELECT COUNT(*) FROM queue WHERE profile = ? AND enriched = 0 AND unavailable = 0",
+            (profile,),
         )
         return int(cur.fetchone()[0])
 
-    def queue_counts(self) -> dict[str, int]:
-        """Размер общего пула по группам: {'Rust': 3, ...} (сколько всего спарсено)."""
+    def queue_counts(self, profile: str) -> dict[str, int]:
         cur = self._conn.execute(
-            "SELECT group_name, COUNT(*) FROM queue GROUP BY group_name"
+            "SELECT group_name, COUNT(*) FROM queue WHERE profile = ? GROUP BY group_name",
+            (profile,),
         )
         return {row[0]: int(row[1]) for row in cur.fetchall()}
 

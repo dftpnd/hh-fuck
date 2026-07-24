@@ -31,14 +31,14 @@ def _vec():
 
 def test_unenriched_excluded_from_ranking(tmp_path):
     store = Store(tmp_path / "t.db")
-    store.enqueue("Rust", "1", "Сырая (только скан)", "u1", "rust", _vec())
-    store.enqueue("Rust", "2", "Обогащённая", "u2", "rust", _vec())
-    store.enrich_row("2", "полное описание rust", "2026-07-01", _vec())
+    store.enqueue("p", "Rust", "1", "Сырая (только скан)", "u1", "rust", _vec())
+    store.enqueue("p", "Rust", "2", "Обогащённая", "u2", "rust", _vec())
+    store.enrich_row("p", "2", "полное описание rust", "2026-07-01", _vec())
     ranked = _hunter(store)._rank_candidates()
     assert [r[1] for r in ranked] == ["2"]
 
 
 def test_all_unenriched_means_no_candidates(tmp_path):
     store = Store(tmp_path / "t.db")
-    store.enqueue("Rust", "1", "Сырая", "u1", "rust", _vec())
+    store.enqueue("p", "Rust", "1", "Сырая", "u1", "rust", _vec())
     assert _hunter(store)._rank_candidates() == []

@@ -12,10 +12,10 @@ from autopilot.tasks.listings import company_key
 
 def _seed(tmp_path):
     store = Store(tmp_path / "t.db")
-    store.enqueue("Rust", "1", "Rust dev (Москва)", "u1", "rust", employer="Рога и Копыта")
-    store.enqueue("Rust", "2", "Rust dev (Питер)", "u2", "rust", employer="Рога и Копыта")
-    store.enqueue("Rust", "3", "Go dev", "u3", "go", employer="Другая")
-    store.enqueue("Rust", "4", "Аноним", "u4", "x")
+    store.enqueue("p", "Rust", "1", "Rust dev (Москва)", "u1", "rust", employer="Рога и Копыта")
+    store.enqueue("p", "Rust", "2", "Rust dev (Питер)", "u2", "rust", employer="Рога и Копыта")
+    store.enqueue("p", "Rust", "3", "Go dev", "u3", "go", employer="Другая")
+    store.enqueue("p", "Rust", "4", "Аноним", "u4", "x")
     return store
 
 
@@ -35,8 +35,8 @@ def test_employers_applied_today_scoped_to_profile(tmp_path):
 
 def test_enqueue_backfills_missing_employer(tmp_path):
     store = Store(tmp_path / "t.db")
-    store.enqueue("Rust", "1", "Rust dev", "u1", "rust")
-    store.enqueue("Rust", "1", "Rust dev", "u1", "rust", employer="Рога и Копыта")
+    store.enqueue("p", "Rust", "1", "Rust dev", "u1", "rust")
+    store.enqueue("p", "Rust", "1", "Rust dev", "u1", "rust", employer="Рога и Копыта")
     rows = store.candidates_for("p")
     assert rows[0][7] == "Рога и Копыта"
 
@@ -59,7 +59,7 @@ def test_migration_adds_employer_column(tmp_path):
     conn.commit()
     conn.close()
     store = Store(db)
-    rows = store.candidates_for("p")
+    rows = store.candidates_for("fullstack")
     assert rows[0][7] is None
 
 

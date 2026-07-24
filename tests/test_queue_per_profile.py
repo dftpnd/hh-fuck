@@ -44,3 +44,30 @@ def test_same_vacancy_two_profiles_two_rows(tmp_path):
     n = store._conn.execute("SELECT COUNT(*) FROM queue WHERE vacancy_id='v9'").fetchone()[0]
     assert n == 2
     store.close()
+
+
+def test_candidates_and_counts_isolated_by_profile(tmp_path):
+    store = Store(tmp_path / "autopilot.db")
+    store.enqueue("back", "Backend Go", "a", "Go dev", "u", "body")
+    store.enqueue("llm", "LLM инженер", "b", "LLM eng", "u", "body")
+    store._conn.execute("UPDATE queue SET enriched = 1")
+    store._conn.commit()
+    back = store.candidates_for("back")
+    assert {r[0] for r in back} == {"a"}
+    assert store.queue_counts("llm") == {"LLM инженер": 1}
+    assert store.unenriched_count("back") == 0
+    store.close()
+
+
+def test_mark_unavailable_scoped(tmp_path):
+    store = Store(tmp_path / "autopilot.db")
+    store.enqueue("back", "Backend Go", "a", "Go dev", "u", "body")
+    store.enqueue("llm", "LLM инженер", "a", "Go dev", "u", "body")
+    store.mark_unavailable("back", "a")
+    assert store._conn.execute(
+        "SELECT unavailable FROM queue WHERE profile='back' AND vacancy_id='a'"
+    ).fetchone()[0] == 1
+    assert store._conn.execute(
+        "SELECT unavailable FROM queue WHERE profile='llm' AND vacancy_id='a'"
+    ).fetchone()[0] == 0
+    store.close()

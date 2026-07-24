@@ -218,23 +218,24 @@ async def run_enrich(settings: Settings, bundle: SiteBundle) -> None:
             store,
             Embedder(settings.embed_model, settings.embed_device),
             bundle.listings_filter,
+            settings.profile_name,
             fetcher=BrowserFetcher(session.context, on_captcha=_ping_captcha),
             pause_gate=gate,
         )
         store.write_scan_status(scan_path, group_names)  # снимок до старта
         try:
-            while store.unenriched_count() > 0:
+            while store.unenriched_count(settings.profile_name) > 0:
                 await gate.wait_if_paused()  # не начинать пачку, стоя на паузе
-                before = store.unenriched_count()
+                before = store.unenriched_count(settings.profile_name)
                 await enricher.enrich_pool()
                 store.write_scan_status(scan_path, group_names)  # прогресс по пачкам
                 # Очередь не убыла (ни обогащено, ни помечено снятым) — реальный ступор
                 # (блок/сеть), а не мёртвые вакансии. Стоп, чтобы не крутить вхолостую.
-                if store.unenriched_count() >= before:
+                if store.unenriched_count(settings.profile_name) >= before:
                     logger.warning(
                         "Обогащение: очередь не сдвинулась при {} необогащённых — "
                         "похоже на блокировку/сеть, останавливаюсь досрочно.",
-                        store.unenriched_count(),
+                        store.unenriched_count(settings.profile_name),
                     )
                     break
         finally:

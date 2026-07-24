@@ -20,38 +20,44 @@ def _all_queue_ids(store):
 
 def test_enqueue_skips_clone_same_employer_title(tmp_path):
     store = Store(tmp_path / "t.db")
-    assert store.enqueue("Rust", "1", "Backend Engineer", "u1", "b", employer="Nitka")
-    assert not store.enqueue("Rust", "2", "Backend Engineer", "u2", "b2", employer="Nitka")
+    assert store.enqueue("p", "Rust", "1", "Backend Engineer", "u1", "b", employer="Nitka")
+    assert not store.enqueue(
+        "p", "Rust", "2", "Backend Engineer", "u2", "b2", employer="Nitka"
+    )
     assert _queue_ids(store) == {"1"}
 
 
 def test_enqueue_clone_key_ignores_case_and_space(tmp_path):
     store = Store(tmp_path / "t.db")
-    store.enqueue("Rust", "1", "Backend Engineer", "u1", "b", employer="Nitka")
+    store.enqueue("p", "Rust", "1", "Backend Engineer", "u1", "b", employer="Nitka")
     assert not store.enqueue(
-        "Rust", "2", "  backend   engineer ", "u2", "b2", employer=" NITKA "
+        "p", "Rust", "2", "  backend   engineer ", "u2", "b2", employer=" NITKA "
     )
     assert _queue_ids(store) == {"1"}
 
 
 def test_enqueue_keeps_same_title_different_employer(tmp_path):
     store = Store(tmp_path / "t.db")
-    store.enqueue("Rust", "1", "Backend Engineer", "u1", "b", employer="Nitka")
-    assert store.enqueue("Rust", "2", "Backend Engineer", "u2", "b2", employer="СП Солюшен")
+    store.enqueue("p", "Rust", "1", "Backend Engineer", "u1", "b", employer="Nitka")
+    assert store.enqueue(
+        "p", "Rust", "2", "Backend Engineer", "u2", "b2", employer="СП Солюшен"
+    )
     assert _queue_ids(store) == {"1", "2"}
 
 
 def test_enqueue_keeps_same_employer_different_title(tmp_path):
     store = Store(tmp_path / "t.db")
-    store.enqueue("Rust", "1", "Backend Engineer", "u1", "b", employer="Nitka")
-    assert store.enqueue("Rust", "2", "Frontend developer", "u2", "b2", employer="Nitka")
+    store.enqueue("p", "Rust", "1", "Backend Engineer", "u1", "b", employer="Nitka")
+    assert store.enqueue(
+        "p", "Rust", "2", "Frontend developer", "u2", "b2", employer="Nitka"
+    )
     assert _queue_ids(store) == {"1", "2"}
 
 
 def test_enqueue_no_collapse_without_employer(tmp_path):
     store = Store(tmp_path / "t.db")
-    store.enqueue("Rust", "1", "Аноним", "u1", "b")
-    assert store.enqueue("Rust", "2", "Аноним", "u2", "b2")
+    store.enqueue("p", "Rust", "1", "Аноним", "u1", "b")
+    assert store.enqueue("p", "Rust", "2", "Аноним", "u2", "b2")
     assert _queue_ids(store) == {"1", "2"}
 
 
@@ -90,7 +96,7 @@ def test_startup_collapses_existing_clones(tmp_path):
     conn.close()
 
     store = Store(db)
-    assert _queue_ids(store) == {"2"}
+    assert _all_queue_ids(store) == {"2"}
 
 
 def test_startup_collapse_prefers_applied_representative(tmp_path):
@@ -104,7 +110,7 @@ def test_startup_collapse_prefers_applied_representative(tmp_path):
         )
     conn.execute(
         "INSERT INTO applications(profile, vacancy_id, title, url, status) "
-        "VALUES ('p', '1', 'Frontend developer', 'u1', 'applied')"
+        "VALUES ('fullstack', '1', 'Frontend developer', 'u1', 'applied')"
     )
     conn.commit()
     conn.close()
@@ -112,7 +118,7 @@ def test_startup_collapse_prefers_applied_representative(tmp_path):
     store = Store(db)
     ids = {r[0] for r in store._conn.execute("SELECT vacancy_id FROM queue")}
     assert ids == {"1"}
-    assert store.candidates_for("p") == []
+    assert store.candidates_for("fullstack") == []
 
 
 def test_startup_collapse_prefers_enriched_over_bare(tmp_path):
@@ -130,7 +136,7 @@ def test_startup_collapse_prefers_enriched_over_bare(tmp_path):
     conn.close()
 
     store = Store(db)
-    assert _queue_ids(store) == {"2"}
+    assert _all_queue_ids(store) == {"2"}
 
 
 def test_startup_collapse_leaves_distinct_vacancies(tmp_path):
@@ -152,42 +158,42 @@ def test_startup_collapse_leaves_distinct_vacancies(tmp_path):
     conn.close()
 
     store = Store(db)
-    assert _queue_ids(store) == {"1", "2", "3"}
+    assert _all_queue_ids(store) == {"1", "2", "3"}
 
 
 def test_enrich_collapses_clone_revealed_by_employer(tmp_path):
     store = Store(tmp_path / "t.db")
-    store.enqueue("g", "1", "Backend Engineer", "u1", "b1")
-    store.enqueue("g", "2", "Backend Engineer", "u2", "b2")
+    store.enqueue("p", "g", "1", "Backend Engineer", "u1", "b1")
+    store.enqueue("p", "g", "2", "Backend Engineer", "u2", "b2")
     assert _all_queue_ids(store) == {"1", "2"}
 
-    store.enrich_row("1", "full1", "2026-07-10", b"v1", employer="Nitka")
-    store.enrich_row("2", "full2", "2026-07-11", b"v2", employer="Nitka")
+    store.enrich_row("p", "1", "full1", "2026-07-10", b"v1", employer="Nitka")
+    store.enrich_row("p", "2", "full2", "2026-07-11", b"v2", employer="Nitka")
 
     assert _all_queue_ids(store) == {"1"}
 
 
 def test_enrich_keeps_applied_representative(tmp_path):
     store = Store(tmp_path / "t.db")
-    store.enqueue("g", "1", "Backend Engineer", "u1", "b1")
-    store.enqueue("g", "2", "Backend Engineer", "u2", "b2")
+    store.enqueue("p", "g", "1", "Backend Engineer", "u1", "b1")
+    store.enqueue("p", "g", "2", "Backend Engineer", "u2", "b2")
     store.record_application("p", "1", "Backend Engineer", "u1", "applied", "письмо")
 
-    store.enrich_row("1", "full1", "2026-07-10", b"v1", employer="Nitka")
-    store.enrich_row("2", "full2", "2026-07-11", b"v2", employer="Nitka")
+    store.enrich_row("p", "1", "full1", "2026-07-10", b"v1", employer="Nitka")
+    store.enrich_row("p", "2", "full2", "2026-07-11", b"v2", employer="Nitka")
 
     assert _all_queue_ids(store) == {"1"}
 
 
 def test_enrich_unique_employer_keeps_row(tmp_path):
     store = Store(tmp_path / "t.db")
-    store.enqueue("g", "1", "Backend Engineer", "u1", "b1")
-    store.enrich_row("1", "full1", "2026-07-10", b"v1", employer="Nitka")
+    store.enqueue("p", "g", "1", "Backend Engineer", "u1", "b1")
+    store.enrich_row("p", "1", "full1", "2026-07-10", b"v1", employer="Nitka")
     assert _all_queue_ids(store) == {"1"}
 
 
 def test_enrich_without_employer_keeps_row(tmp_path):
     store = Store(tmp_path / "t.db")
-    store.enqueue("g", "1", "Backend Engineer", "u1", "b1")
-    store.enrich_row("1", "full1", "2026-07-10", b"v1", employer="")
+    store.enqueue("p", "g", "1", "Backend Engineer", "u1", "b1")
+    store.enrich_row("p", "1", "full1", "2026-07-10", b"v1", employer="")
     assert _all_queue_ids(store) == {"1"}

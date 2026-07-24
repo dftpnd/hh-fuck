@@ -186,10 +186,10 @@ class ListingHunter:
             if self._pause is not None:
                 await self._pause.wait_if_paused()
             self._store.enqueue(
-                group.name, listing.id, listing.title, listing.url, listing.body,
-                embed.to_blob(vec), listing.employer,
+                self._profile, group.name, listing.id, listing.title, listing.url,
+                listing.body, embed.to_blob(vec), listing.employer,
             )
-        in_queue = self._store.queue_counts().get(group.name, 0)
+        in_queue = self._store.queue_counts(self._profile).get(group.name, 0)
         logger.info("Скан «{}» завершён: в очереди группы {} (из {} в выдаче)",
                     group.name, in_queue, len(listings))
         return len(listings)
@@ -284,7 +284,7 @@ class ListingHunter:
                     self._profile, vid, title, url, "skipped", None
                 )
             except ResponseUnavailable:
-                self._store.mark_unavailable(vid)
+                self._store.mark_unavailable(self._profile, vid)
                 logger.info(
                     "🚫 hh: «{}» недоступна для отклика — помечаю снятой", title
                 )
@@ -340,7 +340,7 @@ class ListingHunter:
         При БЛИЗКИХ score (в пределах одной «полки» _TIE_BUCKET) выше ставим
         более свежие по дате публикации.
         """
-        rows = self._store.candidates_for(self._profile, self._groups or None)
+        rows = self._store.candidates_for(self._profile)
         skipped = sum(1 for r in rows if not r[8])
         if skipped:
             logger.warning(
