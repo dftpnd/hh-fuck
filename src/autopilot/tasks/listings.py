@@ -18,6 +18,7 @@ from ..pause import PauseGate
 from ..reviewer import LetterReviewer
 from ..site.base import (
     AlreadyApplied,
+    CaptchaUnsolved,
     DailyLimitReached,
     LikelyRejection,
     Listing,
@@ -259,6 +260,13 @@ class ListingHunter:
                 logger.warning(
                     "hh: суточный лимит откликов (200/24ч) исчерпан — прекращаю проход. "
                     "«{}» остаётся в пуле.", title,
+                )
+                break
+            except CaptchaUnsolved:
+                # Сессию зафлагали и капчу не решили — следующие вакансии упрутся в ту
+                # же капчу. Стоп прохода, вакансия остаётся в пуле.
+                logger.warning(
+                    "🔒 Капча не решена — прекращаю проход. «{}» остаётся в пуле.", title,
                 )
                 break
             except ResponseNeedsQuestions as e:

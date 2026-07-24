@@ -18,6 +18,7 @@ import httpx
 from loguru import logger
 from playwright.async_api import BrowserContext, Error as PlaywrightError
 
+from .hh_captcha import is_captcha, wait_out_captcha
 from .hh_selectors import Sel, parse_publication_date, vacancy_id
 
 # Похоже на настоящий десктоп-браузер: страница вакансии так отдаётся без вызова
@@ -157,21 +158,6 @@ class VacancyUnavailable(Exception):
         self.vid = vid
 
 
-CAPTCHA_POLL_SECONDS = 3.0
-CAPTCHA_MAX_WAIT_SECONDS = 1800.0
-_CAPTCHA_URL_MARK = "/account/captcha"
-
-
-def _is_captcha(url: str) -> bool:
-    """Капча hh, а не страница вакансии.
-
-    Зафлаганную сессию hh уводит редиректом на служебный роут
-    `hh.ru/account/captcha?backurl=<вакансия>` (title «Confirm that you are not a
-    robot»). Живая вакансия остаётся на `/vacancy/<id>`. Признак — маркер в URL:
-    не зависит от языка/вёрстки, виден сразу после навигации через page.url."""
-    return _CAPTCHA_URL_MARK in (url or "")
-
-
 class BrowserFetcher:
     """Чтение вакансии hh через persistent-браузер (той же сессией, что scan/apply).
 
@@ -183,7 +169,7 @@ class BrowserFetcher:
 
     Если сессию зафлагали и hh увёл на капчу (`/account/captcha`) — вкладку НЕ
     закрываем и не перескакиваем дальше, а держим её открытой и ждём, пока капчу
-    решат вручную (см. _wait_out_captcha; при первой капче зовём on_captcha —
+    решат вручную (см. hh_captcha.wait_out_captcha; при первой капче зовём on_captcha —
     TG-пинг), затем продолжаем той же, уже прогретой, сессией."""
 
     def __init__(
@@ -208,8 +194,8 @@ class BrowserFetcher:
             if resp is not None and resp.status in (403, 404):
                 raise VacancyUnavailable(vid)
             await page.wait_for_timeout(random.randint(*self._read_pause_ms))
-            if _is_captcha(page.url):
-                await self._wait_out_captcha(page)
+            if is_captcha(page.url):
+                await wait_out_captcha(page, self._on_captcha, "обогащение")
             raw = await page.content()
         except PlaywrightError as e:
             logger.warning("hh_fetch(браузер): {} — {}", url, e)
@@ -217,25 +203,3 @@ class BrowserFetcher:
         finally:
             await page.close()
         return parse_vacancy_page(raw)
-
-    async def _wait_out_captcha(self, page) -> None:
-        """Держать вкладку с капчей открытой и ждать, пока её решат вручную.
-
-        Пока `page.url` на `/account/captcha` — капча не решена. После решения hh сам
-        редиректит по backurl обратно на вакансию, `page.url` уходит с роута капчи —
-        это сигнал «решено». Опрашиваем url, не перезагружая (перезагрузка сбросила
-        бы решённую капчу). Таймаут-предохранитель, чтобы не висеть вечно."""
-        logger.warning("🔒 hh показал капчу — реши её в открытой вкладке, жду тебя…")
-        if self._on_captcha is not None:
-            await self._on_captcha()
-        waited = 0.0
-        while waited < CAPTCHA_MAX_WAIT_SECONDS:
-            await page.wait_for_timeout(int(CAPTCHA_POLL_SECONDS * 1000))
-            waited += CAPTCHA_POLL_SECONDS
-            if not _is_captcha(page.url):
-                logger.info("✅ Капча пройдена — продолжаю обогащение")
-                await page.wait_for_load_state("domcontentloaded")
-                return
-        logger.warning(
-            "Капча не решена за {:.0f}с — пропускаю вакансию", CAPTCHA_MAX_WAIT_SECONDS
-        )

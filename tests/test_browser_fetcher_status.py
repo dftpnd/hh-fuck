@@ -2,7 +2,7 @@ import asyncio
 
 import pytest
 
-from autopilot.site import hh_fetch
+from autopilot.site import hh_captcha
 from autopilot.site.hh_fetch import BrowserFetcher, VacancyUnavailable
 
 VACANCY_URL = "https://hh.ru/vacancy/1"
@@ -85,8 +85,8 @@ def test_browser_fetcher_parses_live_page():
 
 
 def test_browser_fetcher_waits_out_captcha_then_parses(monkeypatch):
-    monkeypatch.setattr(hh_fetch, "CAPTCHA_POLL_SECONDS", 0.001)
-    monkeypatch.setattr(hh_fetch, "CAPTCHA_MAX_WAIT_SECONDS", 10.0)
+    monkeypatch.setattr(hh_captcha, "POLL_SECONDS", 0.001)
+    monkeypatch.setattr(hh_captcha, "MAX_WAIT_SECONDS", 10.0)
     page = _FakePage(200, [CAPTCHA_URL, CAPTCHA_URL, VACANCY_URL], _live_html())
     pinged = []
     fetcher = BrowserFetcher(
@@ -104,8 +104,8 @@ def test_browser_fetcher_waits_out_captcha_then_parses(monkeypatch):
 
 
 def test_browser_fetcher_gives_up_when_captcha_unsolved(monkeypatch):
-    monkeypatch.setattr(hh_fetch, "CAPTCHA_POLL_SECONDS", 1.0)
-    monkeypatch.setattr(hh_fetch, "CAPTCHA_MAX_WAIT_SECONDS", 2.0)
+    monkeypatch.setattr(hh_captcha, "POLL_SECONDS", 1.0)
+    monkeypatch.setattr(hh_captcha, "MAX_WAIT_SECONDS", 2.0)
     page = _FakePage(200, CAPTCHA_URL, "<html><body>captcha</body></html>")
     fetcher = BrowserFetcher(_FakeContext(page), read_pause_ms=(0, 0))
 

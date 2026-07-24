@@ -6,7 +6,7 @@
 from __future__ import annotations
 
 import random
-from typing import Callable
+from typing import Awaitable, Callable
 
 from loguru import logger
 from playwright.async_api import Page, TimeoutError as PWTimeout
@@ -14,19 +14,28 @@ from playwright.async_api import Page, TimeoutError as PWTimeout
 from ..config import SiteConfig
 from .base import (
     AlreadyApplied,
+    CaptchaUnsolved,
     DailyLimitReached,
     LikelyRejection,
     Listing,
     NoCoverLetterField,
     ResponseNeedsQuestions,
+    ResponseUnavailable,
 )
+from .hh_captcha import is_captcha, wait_out_captcha
 from .hh_selectors import Sel, match_option, vacancy_id
 
 
 class HhListingsOps:
-    def __init__(self, main_page: Page, cfg: SiteConfig) -> None:
+    def __init__(
+        self,
+        main_page: Page,
+        cfg: SiteConfig,
+        on_captcha: Callable[[], Awaitable[None]] | None = None,
+    ) -> None:
         self._page = main_page
         self._cfg = cfg
+        self._on_captcha = on_captcha
 
     async def open_listings(self) -> None:
         await self._page.goto(self._cfg.listings_url, wait_until="domcontentloaded")
@@ -134,6 +143,12 @@ class HhListingsOps:
         try:
             await page.goto(listing.url, wait_until="domcontentloaded", timeout=30000)
             await page.wait_for_timeout(random.randint(300, 900))  # короткое «время на чтение»
+            # Капча вместо вакансии: без ожидания это выглядело как «описание не найдено»
+            # и письмо писалось бы вслепую, по одному заголовку.
+            if is_captcha(page.url) and not await wait_out_captcha(
+                page, self._on_captcha, "чтение вакансии"
+            ):
+                return ""
             desc = page.locator(Sel.vacancy_description).first
             if await desc.count() == 0:
                 logger.warning("hh: описание не найдено для '{}'", listing.title)
@@ -153,6 +168,24 @@ class HhListingsOps:
             Sel.response_url.format(vid=vid), wait_until="domcontentloaded"
         )
         await self._page.wait_for_timeout(600)
+
+        # Зафлаганную сессию hh уводит на `/account/captcha?backurl=…` вместо формы.
+        # Полей там нет, и без этой проверки капча выглядела как «не нашлось поле
+        # сопроводительного»: вакансия молча уходила в пропуск, а мы — на следующую,
+        # где та же капча. Ждём, пока решат руками (TG-пинг), и возвращаемся на форму.
+        if is_captcha(self._page.url):
+            if not await wait_out_captcha(self._page, self._on_captcha, "отклики"):
+                raise CaptchaUnsolved(listing.title)
+            await self._page.goto(
+                Sel.response_url.format(vid=vid), wait_until="domcontentloaded"
+            )
+            await self._page.wait_for_timeout(600)
+
+        if self._response_unavailable():
+            logger.info(
+                "hh: '{}' — forceQuickResponse (недоступна для отклика)", listing.title
+            )
+            raise ResponseUnavailable(listing.title)
 
         # hh исчерпал суточный лимит (200/24ч) — вместо формы страница-заглушка.
         # Это глобальный стоп, а не проблема вакансии: прекращаем проход, вакансию
@@ -261,6 +294,9 @@ class HhListingsOps:
             )
         except Exception:  # noqa: BLE001
             return False
+
+    def _response_unavailable(self) -> bool:
+        return "forceQuickResponse" in self._page.url
 
     async def _fill_questions(
         self, listing: Listing, answer_question: Callable[[str, list[str]], str]

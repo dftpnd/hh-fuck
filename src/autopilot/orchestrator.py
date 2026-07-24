@@ -35,7 +35,17 @@ async def _build(
         raise ValueError(
             f"Неизвестный site.name='{bundle.site.name}'. Доступны: {', '.join(ADAPTERS)}"
         )
-    adapter = adapter_cls(page, bundle.site)
+    transport = TelegramNotifier(settings.telegram_bot_token, bundle.telegram_chat_id)
+    data_dir = settings.db_path.parent
+
+    async def ping_captcha() -> None:
+        if transport.enabled and notifications_enabled(data_dir):
+            await transport.send(
+                f"🔒 [{settings.profile_name}] hh: капча в откликах. "
+                "Реши её в открытом браузере — жду тебя."
+            )
+
+    adapter = adapter_cls(page, bundle.site, on_captcha=ping_captcha)
     brain = QwenBrain(settings)
     store = Store(settings.db_path)
     guard = ActionGuard(settings.dry_run, settings.require_approval)
@@ -46,7 +56,7 @@ async def _build(
     )
 
     notifier = OutcomeNotifier(
-        TelegramNotifier(settings.telegram_bot_token, bundle.telegram_chat_id),
+        transport,
         store,
         PositiveClassifier(brain),
         settings.profile_name,

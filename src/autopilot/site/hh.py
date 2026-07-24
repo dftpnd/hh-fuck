@@ -7,7 +7,7 @@
 """
 from __future__ import annotations
 
-from typing import Callable
+from typing import Awaitable, Callable
 
 from playwright.async_api import Page
 
@@ -18,9 +18,14 @@ from .hh_listings import HhListingsOps
 
 
 class HhAdapter:
-    def __init__(self, page: Page, cfg: SiteConfig) -> None:
+    def __init__(
+        self,
+        page: Page,
+        cfg: SiteConfig,
+        on_captcha: Callable[[], Awaitable[None]] | None = None,
+    ) -> None:
         self._chat = HhChatOps(page, cfg)
-        self._listings = HhListingsOps(page, cfg)
+        self._listings = HhListingsOps(page, cfg, on_captcha=on_captcha)
 
     # --- чат (делегирование в HhChatOps) ---
     async def open_chat(self) -> None:

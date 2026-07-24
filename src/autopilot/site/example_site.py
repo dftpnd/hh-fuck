@@ -20,7 +20,7 @@ def _stable_id(*parts: str) -> str:
 
 
 class ExampleSiteAdapter:
-    def __init__(self, page: Page, cfg: SiteConfig) -> None:
+    def __init__(self, page: Page, cfg: SiteConfig, on_captcha=None) -> None:
         self._page = page
         self._cfg = cfg
         self._sel = cfg.selectors
