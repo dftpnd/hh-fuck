@@ -24,6 +24,7 @@ from ..site.base import (
     Listing,
     NoCoverLetterField,
     ResponseNeedsQuestions,
+    ResponseUnavailable,
     SiteAdapter,
 )
 from ..store import Store
@@ -281,6 +282,11 @@ class ListingHunter:
                 logger.info("⚠️ hh прогнозирует отказ — пропускаю: {}", title)
                 self._store.record_application(
                     self._profile, vid, title, url, "skipped", None
+                )
+            except ResponseUnavailable:
+                self._store.mark_unavailable(vid)
+                logger.info(
+                    "🚫 hh: «{}» недоступна для отклика — помечаю снятой", title
                 )
             except NoCoverLetterField:
                 # Без письма не откликаемся; не записываем — вакансия остаётся
