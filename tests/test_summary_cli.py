@@ -1,4 +1,32 @@
+import json
+import os
+import subprocess
+import sys
+
 from autopilot.store import Store
+
+
+def test_summary_cli_prints_json_without_torch(tmp_path):
+    db = tmp_path / "autopilot.db"
+    store = Store(db)
+    store.enqueue("fullstack", "Fullstack Python", "a", "Py dev", "u", "body")
+    store.log_event("fullstack", "applied")
+    store.close()
+
+    env = dict(os.environ, DB_PATH=str(db))
+    root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    code = (
+        "import sys, autopilot.__main__ as m; m.main(); "
+        "assert 'torch' not in sys.modules, 'torch imported!'"
+    )
+    proc = subprocess.run(
+        [sys.executable, "-c", code, "summary", "--profile", "fullstack"],
+        cwd=root, env=env, capture_output=True, text=True,
+    )
+    assert proc.returncode == 0, proc.stderr
+    payload = json.loads(proc.stdout.strip().splitlines()[-1])
+    assert payload["applied"]["total"] == 1
+    assert payload["unenriched"] == 1
 
 
 def test_summary_payload_shape(tmp_path):

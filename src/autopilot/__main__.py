@@ -11,7 +11,9 @@
                       вакансиям полное описание + дату публикации + вектор от полного
                       текста, пока не закончатся, и выход.
   autopilot run --apply — постоянная работа: разбирать очередь скана (одно окно).
-  autopilot scan-status — переписать data/scan.json (группы + счётчики) без браузера.
+  autopilot summary --profile <name> [--since <iso>] — JSON-сводка профиля в stdout
+                      (счётчики за ход/всё время, новые вакансии по группам, топ, лимит).
+                      Только SQL по autopilot.db, без браузера и без torch — для виджета.
   autopilot cleanup — выйти из чатов с отказом и старше 2 недель (--dry: только показать).
 
   Фазы (чат / скан / отклики) запускаются по отдельности (вручную/кнопками виджета):
@@ -103,7 +105,7 @@ def main() -> None:
     parser = argparse.ArgumentParser(prog="autopilot")
     parser.add_argument(
         "command",
-        choices=["login", "login-google", "once", "run", "scan-status", "cleanup", "reply-hr"],
+        choices=["login", "login-google", "once", "run", "summary", "cleanup", "reply-hr"],
         help="что делать",
     )
     parser.add_argument("--log-level", default="INFO")
@@ -130,6 +132,10 @@ def main() -> None:
     parser.add_argument(
         "--group", default=None,
         help="run --scan: имя группы поиска (без него — сканируются все группы)",
+    )
+    parser.add_argument(
+        "--since", default=None,
+        help="summary: ISO-время старта хода (окно «за цикл»)",
     )
     parser.add_argument(
         "--profile", default=None,
@@ -167,17 +173,20 @@ def main() -> None:
         asyncio.run(run_once(settings, bundle))
     elif args.command == "cleanup":
         asyncio.run(run_cleanup(settings, bundle, dry_run=args.dry))
-    elif args.command == "scan-status":
-        # Без браузера: переписать data/scan.json из конфига и БД. Виджету — чтобы
-        # показать кнопки групп и число новых вакансий до первого запуска скана.
+    elif args.command == "summary":
+        import json as _json
         store = Store(settings.db_path)
         try:
-            store.write_scan_status(
-                settings.db_path.parent / "scan.json",
+            payload = store.summary_payload(
+                settings.profile_name,
+                args.since,
                 [g.name for g in bundle.site.groups()],
+                bundle.listings_filter.daily_limit,
             )
         finally:
             store.close()
+        print(_json.dumps(payload, ensure_ascii=False))
+        return
     else:  # run — ровно одна фаза (одно окно), запускается вручную
         chosen = [p for p, on in (("chat", args.chat), ("apply", args.apply),
                                   ("scan", args.scan), ("enrich", args.enrich)) if on]
