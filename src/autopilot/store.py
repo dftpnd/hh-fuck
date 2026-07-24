@@ -419,7 +419,7 @@ class Store:
             "FROM queue q WHERE NOT EXISTS ("
             "  SELECT 1 FROM applications a "
             "  WHERE a.vacancy_id = q.vacancy_id AND a.profile = ?"
-            ")"
+            ") AND q.unavailable = 0"
         )
         params: list = [profile]
         if groups:
