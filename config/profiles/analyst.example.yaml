@@ -35,10 +35,10 @@ form_facts: >-
   полная; формат работы — на месте работодателя; опыт — N лет; навыки — системный
   анализ, ТЗ, BPMN, UML, OpenAPI, SQL, ...; образование — ...
 
-# Группа поиска профиля «analyst». Из общего пула берёт только эту. Имя = как в base
-# config.yaml (text=Системный+аналитик).
-groups:
-  - "Системный аналитик"
+# Поиски профиля «analyst». Свой пул: скан ходит только сюда.
+site:
+  listings_urls:
+    - {name: "Системный аналитик", url: "https://hh.ru/search/vacancy?text=Системный+аналитик&work_format=REMOTE&order_by=publication_time&search_period=30&ored_clusters=true"}
 
 # Telegram chat_id этого профиля (свой аккаунт TG). Пусто → уведомления выключены.
 telegram_chat_id: ""

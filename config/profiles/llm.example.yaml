@@ -31,10 +31,10 @@ form_facts: >-
   LLM Engineer; тип занятости — полная; формат работы — на месте работодателя,
   удалённо, гибрид; опыт — N лет; стек — ...; образование — ...
 
-# Группы поиска профиля «llm» — из общего пула берёт только эту группу (см. base
-# config.yaml: text=LLM+инженер в listings_urls, "LLM инженер" в groups).
-groups:
-  - "LLM инженер"
+# Поиски профиля «llm». Свой пул: скан ходит только сюда.
+site:
+  listings_urls:
+    - {name: "LLM инженер", url: "https://hh.ru/search/vacancy?text=LLM+инженер&work_format=REMOTE&order_by=publication_time&search_period=30&ored_clusters=true"}
 
 # Telegram chat_id этого профиля (свой аккаунт TG). Пусто → уведомления выключены.
 telegram_chat_id: ""

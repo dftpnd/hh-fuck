@@ -34,13 +34,13 @@ form_facts: >-
   Backend (Node.js / Go); тип занятости — полная; формат работы — только удалённо;
   опыт — N лет; стек — ...; зарплата — от N ₽.
 
-# Группы поиска профиля «back» (бэкенд Node.js/Go). Из общего пула берёт только эти —
-# фулстак-группы (Frontend, Fullstack *) не его. Имена = как в base config.yaml (text=).
-groups:
-  - "Backend Go"
-  - "Backend Python"
-  - "Node.js разработчик"
-  - "Rust разработчик"
+# Поиски профиля «back» (бэкенд Node.js/Go/Rust). Свой пул: скан ходит только сюда.
+site:
+  listings_urls:
+    - {name: "Backend Go", url: "https://hh.ru/search/vacancy?text=Backend+Go&work_format=REMOTE&order_by=publication_time&search_period=30&ored_clusters=true"}
+    - {name: "Backend Python", url: "https://hh.ru/search/vacancy?text=Backend+Python&work_format=REMOTE&order_by=publication_time&search_period=30&ored_clusters=true"}
+    - {name: "Node.js разработчик", url: "https://hh.ru/search/vacancy?text=Node.js+разработчик&work_format=REMOTE&order_by=publication_time&search_period=30&ored_clusters=true"}
+    - {name: "Rust разработчик", url: "https://hh.ru/search/vacancy?text=Rust+разработчик&work_format=REMOTE&order_by=publication_time&ored_clusters=true"}
 
 # Telegram chat_id этого профиля (свой аккаунт TG). Пусто → уведомления выключены.
 telegram_chat_id: ""
