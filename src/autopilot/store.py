@@ -79,7 +79,8 @@ CREATE TABLE IF NOT EXISTS chats (
 -- проход enrich открывает вакансию, дописывает ПОЛНОЕ описание (body), дату публикации
 -- (published_at, ISO YYYY-MM-DD) и пересчитывает embedding от полного текста; enriched=1.
 CREATE TABLE IF NOT EXISTS queue (
-    vacancy_id   TEXT PRIMARY KEY,
+    profile      TEXT NOT NULL DEFAULT 'fullstack',
+    vacancy_id   TEXT NOT NULL,
     group_name   TEXT NOT NULL,
     title        TEXT,
     url          TEXT,
@@ -89,7 +90,8 @@ CREATE TABLE IF NOT EXISTS queue (
     employer     TEXT,
     enriched     INTEGER NOT NULL DEFAULT 0,
     unavailable  INTEGER NOT NULL DEFAULT 0,
-    found_at     TEXT DEFAULT (datetime('now','localtime'))
+    found_at     TEXT DEFAULT (datetime('now','localtime')),
+    PRIMARY KEY (profile, vacancy_id)
 );
 CREATE TABLE IF NOT EXISTS notify_targets (
     tg_message_id INTEGER PRIMARY KEY,
@@ -148,6 +150,32 @@ class Store:
                 ALTER TABLE applications_new RENAME TO applications;
                 """
             )
+        q_pk = self._conn.execute("PRAGMA table_info(queue)").fetchall()
+        q_has_profile = any(r[1] == "profile" for r in q_pk)
+        if q_pk and not q_has_profile:
+            self._conn.executescript(
+                """
+                CREATE TABLE queue_new (
+                    profile      TEXT NOT NULL DEFAULT 'fullstack',
+                    vacancy_id   TEXT NOT NULL,
+                    group_name   TEXT NOT NULL,
+                    title        TEXT, url TEXT, body TEXT, embedding BLOB,
+                    published_at TEXT, employer TEXT,
+                    enriched     INTEGER NOT NULL DEFAULT 0,
+                    unavailable  INTEGER NOT NULL DEFAULT 0,
+                    found_at     TEXT DEFAULT (datetime('now','localtime')),
+                    PRIMARY KEY (profile, vacancy_id)
+                );
+                INSERT INTO queue_new
+                    (profile, vacancy_id, group_name, title, url, body, embedding,
+                     published_at, employer, enriched, unavailable, found_at)
+                    SELECT 'fullstack', vacancy_id, group_name, title, url, body, embedding,
+                           published_at, employer, enriched, unavailable, found_at
+                    FROM queue;
+                DROP TABLE queue;
+                ALTER TABLE queue_new RENAME TO queue;
+                """
+            )
         q_cols = {r[1] for r in self._conn.execute("PRAGMA table_info(queue)")}
         if "embedding" not in q_cols:
             self._conn.execute("ALTER TABLE queue ADD COLUMN embedding BLOB")
@@ -190,23 +218,25 @@ class Store:
 
     def _collapse_clones(self) -> None:
         applied = self._applied_ids()
-        groups: dict[tuple[str, str], list[tuple]] = {}
+        groups: dict[tuple[str, str, str], list[tuple]] = {}
         rows = self._conn.execute(
-            "SELECT vacancy_id, employer, title, enriched, found_at FROM queue "
+            "SELECT profile, vacancy_id, employer, title, enriched, found_at FROM queue "
             "WHERE employer IS NOT NULL AND employer <> ''"
         )
-        for vid, employer, title, enriched, found_at in rows:
+        for profile, vid, employer, title, enriched, found_at in rows:
             key = _clone_key(employer, title)
             if key is None:
                 continue
-            groups.setdefault(key, []).append((vid, enriched, found_at))
-        drop: list[tuple[str]] = []
-        for clones in groups.values():
+            groups.setdefault((profile, key[0], key[1]), []).append((vid, enriched, found_at))
+        drop: list[tuple[str, str]] = []
+        for (profile, *_), clones in groups.items():
             if len(clones) < 2:
                 continue
-            drop.extend((c[0],) for c in _rank_clones(clones, applied)[1:])
+            drop.extend((profile, c[0]) for c in _rank_clones(clones, applied)[1:])
         if drop:
-            self._conn.executemany("DELETE FROM queue WHERE vacancy_id = ?", drop)
+            self._conn.executemany(
+                "DELETE FROM queue WHERE profile = ? AND vacancy_id = ?", drop
+            )
             self._conn.commit()
 
     def _collapse_group(self, employer: str, title: str) -> None:
@@ -220,12 +250,13 @@ class Store:
         self._conn.executemany("DELETE FROM queue WHERE vacancy_id = ?", drop)
         self._conn.commit()
 
-    def _clone_exists(self, employer: str, title: str) -> bool:
+    def _clone_exists(self, profile: str, employer: str, title: str) -> bool:
         key = _clone_key(employer, title)
         if key is None:
             return False
         cur = self._conn.execute(
-            "SELECT title FROM queue WHERE lower(trim(employer)) = ?", (key[0],)
+            "SELECT title FROM queue WHERE profile = ? AND lower(trim(employer)) = ?",
+            (profile, key[0]),
         )
         return any(_norm(row[0]) == key[1] for row in cur)
 
@@ -356,45 +387,34 @@ class Store:
 
     # --- общий пул вакансий (скан наполняет, отклики каждого профиля берут релевантное) ---
     def enqueue(
-        self, group_name: str, vacancy_id: str, title: str, url: str, body: str,
-        embedding: bytes | None = None, employer: str = "",
+        self, profile: str, group_name: str, vacancy_id: str, title: str, url: str,
+        body: str, embedding: bytes | None = None, employer: str = "",
     ) -> bool:
-        """Положить вакансию в общий пул. False — не клали.
-
-        Пул общий на все профили: сканим один раз. embedding — вектор описания для
-        подбора под резюме. Если вакансия уже есть (тот же id), но без вектора/
-        работодателя — дописываем недостающее и возвращаем False.
-
-        Клоны по городам (тот же employer+title, другой vacancy_id) схлопываем: если
-        такой уже в пуле — новый не кладём (False). Иначе не откликались бы дважды и
-        не обогащали каждую копию по отдельности. Без employer схлопывать нечем —
-        такую строку кладём как есть.
-        """
         known = self._conn.execute(
-            "SELECT 1 FROM queue WHERE vacancy_id = ?", (vacancy_id,)
+            "SELECT 1 FROM queue WHERE profile = ? AND vacancy_id = ?",
+            (profile, vacancy_id),
         ).fetchone()
         if known is not None:
             if embedding is not None:
                 self._conn.execute(
                     "UPDATE queue SET embedding = ? "
-                    "WHERE vacancy_id = ? AND embedding IS NULL",
-                    (embedding, vacancy_id),
+                    "WHERE profile = ? AND vacancy_id = ? AND embedding IS NULL",
+                    (embedding, profile, vacancy_id),
                 )
             if employer:
                 self._conn.execute(
                     "UPDATE queue SET employer = ? "
-                    "WHERE vacancy_id = ? AND (employer IS NULL OR employer = '')",
-                    (employer, vacancy_id),
+                    "WHERE profile = ? AND vacancy_id = ? AND (employer IS NULL OR employer = '')",
+                    (employer, profile, vacancy_id),
                 )
             self._conn.commit()
             return False
-        if self._clone_exists(employer, title):
+        if self._clone_exists(profile, employer, title):
             return False
         self._conn.execute(
-            "INSERT INTO "
-            "queue(vacancy_id, group_name, title, url, body, embedding, employer) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?)",
-            (vacancy_id, group_name, title, url, body, embedding, employer or None),
+            "INSERT INTO queue(profile, vacancy_id, group_name, title, url, body, embedding, employer) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            (profile, vacancy_id, group_name, title, url, body, embedding, employer or None),
         )
         self._conn.commit()
         return True
