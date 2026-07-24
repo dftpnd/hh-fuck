@@ -111,6 +111,12 @@ CREATE TABLE IF NOT EXISTS tg_state (
     id     INTEGER PRIMARY KEY CHECK (id = 0),
     offset INTEGER NOT NULL DEFAULT 0
 );
+CREATE TABLE IF NOT EXISTS events (
+    profile TEXT NOT NULL,
+    kind    TEXT NOT NULL,
+    ts      TEXT DEFAULT (datetime('now','localtime'))
+);
+CREATE INDEX IF NOT EXISTS events_profile_ts ON events(profile, ts);
 """
 
 
@@ -508,6 +514,33 @@ class Store:
             (profile,),
         )
         return {row[0]: int(row[1]) for row in cur.fetchall()}
+
+    _EVENT_KINDS = ("applied", "reply", "captcha", "form_filled", "http_403", "expired")
+
+    def log_event(self, profile: str, kind: str) -> None:
+        self._conn.execute(
+            "INSERT INTO events(profile, kind) VALUES (?, ?)", (profile, kind)
+        )
+        self._conn.commit()
+
+    def count_events(self, profile: str, since: str | None) -> dict:
+        out = {k: {"turn": 0, "total": 0} for k in self._EVENT_KINDS}
+        for kind, total in self._conn.execute(
+            "SELECT kind, COUNT(*) FROM events WHERE profile = ? GROUP BY kind", (profile,)
+        ):
+            if kind in out:
+                out[kind]["total"] = int(total)
+        if since is None:
+            for k in out:
+                out[k]["turn"] = out[k]["total"]
+            return out
+        for kind, turn in self._conn.execute(
+            "SELECT kind, COUNT(*) FROM events WHERE profile = ? AND ts >= ? GROUP BY kind",
+            (profile, since),
+        ):
+            if kind in out:
+                out[kind]["turn"] = int(turn)
+        return out
 
     def write_scan_status(self, path: Path, group_names: list[str]) -> None:
         """Записать per-group счётчики очереди в scan.json (его читает виджет).
