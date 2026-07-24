@@ -10,7 +10,7 @@ from .answerer import QuestionAnswerer
 from .browser import BrowserSession
 from .config import Settings, SiteBundle
 from .embed import Embedder
-from .llm import QwenBrain
+from .llm import LlmUnavailable, QwenBrain
 from .notify import TelegramNotifier, notifications_enabled
 from .pause import PauseGate
 from .reviewer import LetterReviewer
@@ -246,6 +246,25 @@ def reply_to_hr(settings: Settings, bundle: SiteBundle, hr_text: str) -> str:
     return brain.complete(system, hr_text.strip())
 
 
+async def _preflight_llm(settings: Settings, bundle: SiteBundle) -> None:
+    brain = QwenBrain(settings)
+    try:
+        await asyncio.to_thread(brain.ping)
+    except LlmUnavailable as exc:
+        logger.error(
+            "🧠 LLM не отвечает корректно (base_url={}, model={}): {}. "
+            "Автопилот не стартует — проверь LLM_MODEL/LLM_API_KEY в .env.",
+            settings.llm_base_url, settings.llm_model, exc,
+        )
+        transport = TelegramNotifier(settings.telegram_bot_token, bundle.telegram_chat_id)
+        if transport.enabled and notifications_enabled(settings.db_path.parent):
+            await transport.send(
+                f"🧠 [{settings.profile_name}] автопилот не стартовал: LLM недоступна.\n"
+                f"model={settings.llm_model}\n{exc}"
+            )
+        raise SystemExit(1) from exc
+
+
 async def run_forever(settings: Settings, bundle: SiteBundle, *, phase: str) -> None:
     """Постоянная работа автопилота в ОДНОЙ фазе (одно окно браузера).
 
@@ -259,6 +278,8 @@ async def run_forever(settings: Settings, bundle: SiteBundle, *, phase: str) -> 
     """
     if phase not in ("chat", "apply"):
         raise ValueError(f"Неизвестная фаза {phase!r}: ожидается 'chat' или 'apply'")
+
+    await _preflight_llm(settings, bundle)
 
     gate = _install_pause_gate()
 

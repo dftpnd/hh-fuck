@@ -15,10 +15,39 @@ import json
 from typing import Any
 
 from loguru import logger
-from openai import OpenAI
-from tenacity import retry, stop_after_attempt, wait_exponential
+from openai import (
+    APIConnectionError,
+    APIError,
+    APIStatusError,
+    APITimeoutError,
+    OpenAI,
+    RateLimitError,
+)
+from tenacity import (
+    RetryError,
+    retry,
+    retry_if_exception_type,
+    stop_after_attempt,
+    wait_exponential,
+)
 
 from .config import Settings
+
+
+class LlmUnavailable(Exception):
+    pass
+
+
+def _is_permanent(exc: APIError) -> bool:
+    if isinstance(exc, (APIConnectionError, APITimeoutError, RateLimitError)):
+        return False
+    if isinstance(exc, APIStatusError):
+        return 400 <= exc.status_code < 500 and exc.status_code != 429
+    return False
+
+
+def _describe(exc: BaseException | None) -> str:
+    return str(exc)[:300] if exc is not None else "неизвестная ошибка LLM"
 
 
 class QwenBrain:
@@ -36,23 +65,41 @@ class QwenBrain:
             return {"chat_template_kwargs": {"enable_thinking": False}}
         return {}
 
-    @retry(stop=stop_after_attempt(3), wait=wait_exponential(min=1, max=10))
-    def complete(self, system: str, user: str) -> str:
+    @retry(
+        retry=retry_if_exception_type((APIError, RuntimeError)),
+        stop=stop_after_attempt(3),
+        wait=wait_exponential(min=1, max=10),
+    )
+    def _request(self, system: str, user: str) -> str:
         logger.debug("LLM запрос: model={} tokens<={}", self._model, self._max_tokens)
-        resp = self._client.chat.completions.create(
-            model=self._model,
-            messages=[
-                {"role": "system", "content": system},
-                {"role": "user", "content": user},
-            ],
-            max_tokens=self._max_tokens,
-            temperature=0.6,
-            extra_body=self._extra_body(),
-        )
+        try:
+            resp = self._client.chat.completions.create(
+                model=self._model,
+                messages=[
+                    {"role": "system", "content": system},
+                    {"role": "user", "content": user},
+                ],
+                max_tokens=self._max_tokens,
+                temperature=0.6,
+                extra_body=self._extra_body(),
+            )
+        except APIError as exc:
+            if _is_permanent(exc):
+                raise LlmUnavailable(_describe(exc)) from exc
+            raise
         content = (resp.choices[0].message.content or "").strip()
         if not content:
             raise RuntimeError("LLM вернула пустой ответ (проверьте enable_thinking=false)")
         return content
+
+    def complete(self, system: str, user: str) -> str:
+        try:
+            return self._request(system, user)
+        except RetryError as exc:
+            raise LlmUnavailable(_describe(exc.last_attempt.exception())) from exc
+
+    def ping(self) -> None:
+        self.complete("Ответь одним словом: ок.", "ping")
 
     def complete_json(self, system: str, user: str) -> dict[str, Any]:
         """Ответ, из которого пытаемся вытащить JSON-объект."""

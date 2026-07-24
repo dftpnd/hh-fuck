@@ -26,7 +26,7 @@ class Settings(BaseSettings):
     # LLM (DeepSeek Platform, OpenAI-совместимый API)
     llm_base_url: str = "https://api.deepseek.com/v1"
     llm_api_key: str = "EMPTY"
-    llm_model: str = "deepseek-chat"
+    llm_model: str = "deepseek-v4-flash"
     llm_max_tokens: int = 1024
     # thinking-хак (chat_template_kwargs) — только для vLLM/Qwen; для DeepSeek False.
     llm_disable_thinking: bool = False

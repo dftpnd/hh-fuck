@@ -13,7 +13,7 @@ from .. import embed
 from ..answerer import QuestionAnswerer
 from ..config import ListingsFilter, Prompts, SearchGroup
 from ..embed import Embedder
-from ..llm import QwenBrain
+from ..llm import LlmUnavailable, QwenBrain
 from ..pause import PauseGate
 from ..reviewer import LetterReviewer
 from ..site.base import (
@@ -262,6 +262,12 @@ class ListingHunter:
                 logger.warning(
                     "hh: суточный лимит откликов (200/24ч) исчерпан — прекращаю проход. "
                     "«{}» остаётся в пуле.", title,
+                )
+                break
+            except LlmUnavailable as e:
+                logger.error(
+                    "🧠 LLM недоступна — прекращаю проход. «{}» остаётся в пуле. "
+                    "Причина: {}", title, e,
                 )
                 break
             except CaptchaUnsolved:
