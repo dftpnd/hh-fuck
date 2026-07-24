@@ -409,6 +409,8 @@ class Store:
         Backend Go / Rust и откликался на них). None или пустой список — все группы
         (обратная совместимость: профиль без allow-list видит весь пул).
 
+        Недоступные вакансии (unavailable = 1) в пул не попадают.
+
         Строки: (vacancy_id, group_name, title, url, body, embedding, published_at,
         employer, enriched). published_at (ISO или None) — для тай-брейка по свежести
         при близких score; employer (или None) — для правила «компании — один отклик
@@ -443,7 +445,7 @@ class Store:
         return cur.fetchall()
 
     def mark_unavailable(self, vacancy_id: str) -> None:
-        """Пометить вакансию недоступной (hh 403): убрать из очереди enrich/откликов."""
+        """Пометить вакансию недоступной для отклика (enrich 403/404 или apply forceQuickResponse): убрать из очереди enrich/откликов."""
         self._conn.execute(
             "UPDATE queue SET unavailable = 1 WHERE vacancy_id = ?", (vacancy_id,)
         )
