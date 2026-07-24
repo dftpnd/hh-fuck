@@ -568,6 +568,43 @@ class Store:
         except (ValueError, TypeError):
             return []
 
+    def last_scan_date(self, profile: str) -> str | None:
+        row = self._conn.execute(
+            "SELECT date(MAX(found_at)) FROM queue WHERE profile = ?", (profile,)
+        ).fetchone()
+        return row[0] if row else None
+
+    def new_by_group(self, profile: str, group_names: list[str]) -> list[dict]:
+        counts = {
+            row[0]: int(row[1]) for row in self._conn.execute(
+                "SELECT group_name, COUNT(*) FROM queue "
+                "WHERE profile = ? AND enriched = 0 AND unavailable = 0 GROUP BY group_name",
+                (profile,),
+            )
+        }
+        return [{"name": g, "new": counts.get(g, 0)} for g in group_names]
+
+    def summary_payload(
+        self, profile: str, since: str | None, group_names: list[str], daily_limit: int
+    ) -> dict:
+        counts = self.count_events(profile, since)
+        now = self._conn.execute("SELECT datetime('now','localtime')").fetchone()[0]
+        return {
+            "applied": counts["applied"],
+            "replies": counts["reply"],
+            "captcha": counts["captcha"],
+            "forms": counts["form_filled"],
+            "http_403": counts["http_403"],
+            "expired": counts["expired"],
+            "groups": self.new_by_group(profile, group_names),
+            "unenriched": self.unenriched_count(profile),
+            "last_scan_date": self.last_scan_date(profile),
+            "top": self.get_top(profile),
+            "applied_today": self.applied_today(profile),
+            "daily_limit": daily_limit,
+            "updated_at": now,
+        }
+
     def write_scan_status(self, path: Path, group_names: list[str]) -> None:
         """Записать per-group счётчики очереди в scan.json (его читает виджет).
 
