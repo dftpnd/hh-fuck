@@ -18,6 +18,16 @@ def test_log_and_count(tmp_path):
     store.close()
 
 
+def test_top_snapshot_roundtrip(tmp_path):
+    store = Store(tmp_path / "autopilot.db")
+    store.set_top("back", ["Go dev", "Rust dev"])
+    assert store.get_top("back") == ["Go dev", "Rust dev"]
+    store.set_top("back", ["Only one"])
+    assert store.get_top("back") == ["Only one"]
+    assert store.get_top("llm") == []
+    store.close()
+
+
 def test_turn_window_by_since(tmp_path):
     store = Store(tmp_path / "autopilot.db")
     store._conn.execute(

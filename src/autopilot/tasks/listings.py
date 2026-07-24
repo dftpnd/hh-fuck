@@ -212,6 +212,7 @@ class ListingHunter:
             logger.info("Дневной лимит откликов достигнут ({}).", self._flt.daily_limit)
             return 0
         ranked = self._rank_candidates()
+        self._store.set_top(self._profile, [row[3] for row in ranked[:5]])
         if not ranked:
             logger.info("Нет подходящих вакансий в пуле — нечего откликать.")
             return 0

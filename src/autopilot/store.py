@@ -117,6 +117,11 @@ CREATE TABLE IF NOT EXISTS events (
     ts      TEXT DEFAULT (datetime('now','localtime'))
 );
 CREATE INDEX IF NOT EXISTS events_profile_ts ON events(profile, ts);
+CREATE TABLE IF NOT EXISTS profile_meta (
+    profile    TEXT PRIMARY KEY,
+    top_json   TEXT,
+    updated_at TEXT DEFAULT (datetime('now','localtime'))
+);
 """
 
 
@@ -541,6 +546,27 @@ class Store:
             if kind in out:
                 out[kind]["turn"] = int(turn)
         return out
+
+    def set_top(self, profile: str, titles: list[str]) -> None:
+        self._conn.execute(
+            "INSERT INTO profile_meta(profile, top_json, updated_at) "
+            "VALUES (?, ?, datetime('now','localtime')) "
+            "ON CONFLICT(profile) DO UPDATE SET "
+            "top_json = excluded.top_json, updated_at = excluded.updated_at",
+            (profile, json.dumps(titles, ensure_ascii=False)),
+        )
+        self._conn.commit()
+
+    def get_top(self, profile: str) -> list[str]:
+        row = self._conn.execute(
+            "SELECT top_json FROM profile_meta WHERE profile = ?", (profile,)
+        ).fetchone()
+        if not row or not row[0]:
+            return []
+        try:
+            return list(json.loads(row[0]))
+        except (ValueError, TypeError):
+            return []
 
     def write_scan_status(self, path: Path, group_names: list[str]) -> None:
         """Записать per-group счётчики очереди в scan.json (его читает виджет).
