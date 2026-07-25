@@ -123,6 +123,11 @@ CREATE TABLE IF NOT EXISTS profile_meta (
     ranked_count INTEGER NOT NULL DEFAULT 0,
     updated_at   TEXT DEFAULT (datetime('now','localtime'))
 );
+CREATE TABLE IF NOT EXISTS scan_runs (
+    profile TEXT NOT NULL,
+    ran_on  TEXT NOT NULL,
+    PRIMARY KEY (profile, ran_on)
+);
 """
 
 
@@ -618,7 +623,20 @@ class Store:
         except (ValueError, TypeError):
             return []
 
+    def mark_scan_run(self, profile: str) -> None:
+        self._conn.execute(
+            "INSERT OR IGNORE INTO scan_runs(profile, ran_on) "
+            "VALUES (?, date('now','localtime'))",
+            (profile,),
+        )
+        self._conn.commit()
+
     def last_scan_date(self, profile: str) -> str | None:
+        row = self._conn.execute(
+            "SELECT MAX(ran_on) FROM scan_runs WHERE profile = ?", (profile,)
+        ).fetchone()
+        if row and row[0] is not None:
+            return row[0]
         row = self._conn.execute(
             "SELECT date(MAX(found_at)) FROM queue WHERE profile = ?", (profile,)
         ).fetchone()
