@@ -190,6 +190,7 @@ async def run_scan(
                 await gate.wait_if_paused()  # не начинать группу, стоя на паузе
                 logger.info("Скан группы «{}» запущен.", group.name)
                 await listings.scan_group(group)
+                store.mark_scan_run(settings.profile_name)
         finally:
             store.close()
 
