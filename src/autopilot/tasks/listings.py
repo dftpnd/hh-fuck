@@ -26,6 +26,7 @@ from ..site.base import (
     ResponseNeedsQuestions,
     ResponseUnavailable,
     SiteAdapter,
+    SubmitNotFound,
 )
 from ..store import Store
 from .guard import ActionGuard
@@ -33,6 +34,11 @@ from .guard import ActionGuard
 # Ширина «полки» близких score: вакансии в пределах этого косинуса считаем равными
 # по релевантности, и внутри полки выше ставим более свежие (тай-брейк по дате).
 _TIE_BUCKET = 0.01
+
+# Столько ПОДРЯД сорвавшихся откликов (SubmitNotFound/неожиданная ошибка) прекращают
+# проход: это сломанная разметка/сеть, а не вакансии. 24.07 без предохранителя бот
+# за полчаса пожёг 55 лучших кандидатов об одну сменившуюся кнопку отправки.
+_FAIL_STREAK_LIMIT = 3
 
 
 def company_key(employer: str | None) -> str:
@@ -65,6 +71,9 @@ class ListingHunter:
         self._guard = guard
         self._prompts = prompts
         self._flt = flt
+        self._title_stops = [
+            k.lower() for k in (getattr(flt, "exclude_title_keywords", None) or [])
+        ]
         self._reviewer = reviewer
         self._answerer = answerer
         self._embedder = embedder
@@ -194,15 +203,18 @@ class ListingHunter:
                     group.name, in_queue, len(listings))
         return len(listings)
 
-    async def apply_from_queue(self) -> int:
-        """Один проход откликов: из ОБЩЕГО пула берём вакансии, наиболее подходящие
-        резюме этого профиля (косинус эмбеддингов), и откликаемся лучшими сверху.
+    async def apply_from_queue(self) -> int | None:
+        """Один проход откликов: из пула профиля берём вакансии, наиболее подходящие
+        его резюме (косинус эмбеддингов), и откликаемся лучшими сверху.
 
-        Пул общий на все профили; «уже откликался» — по этому профилю (candidates_for
-        исключает такие). Каждый профиль независимо берёт свой топ, поэтому одна вакансия
-        может достаться нескольким профилям — это допустимо. Порог min_similarity
-        отсекает совсем нерелевантное; необогащённые вакансии в отклик не идут
-        вовсе (см. _rank_candidates). Возвращает число обработанных за проход.
+        «Уже откликался» — по этому профилю (candidates_for исключает такие). Порог
+        min_similarity отсекает совсем нерелевантное; необогащённые вакансии в отклик
+        не идут вовсе (см. _rank_candidates). Возвращает число обработанных за проход;
+        None — пул пуст (кандидатов нет вовсе), фазе больше нечего делать.
+
+        Предохранитель от системных сбоев: _FAIL_STREAK_LIMIT сорвавшихся ПОДРЯД
+        (кнопка отправки не нашлась / неожиданная ошибка) прекращают проход — иначе
+        сломанная разметка hh жжёт весь пул одним проходом.
 
         Одной компании — не больше одного отклика в день: работодатели клонируют
         вакансию по городам, и в порядке «по свежести» бот иначе откликался на все
@@ -212,10 +224,10 @@ class ListingHunter:
             logger.info("Дневной лимит откликов достигнут ({}).", self._flt.daily_limit)
             return 0
         ranked = self._rank_candidates()
-        self._store.set_top(self._profile, [row[3] for row in ranked[:5]])
+        self._store.set_top(self._profile, [row[3] for row in ranked[:5]], len(ranked))
         if not ranked:
             logger.info("Нет подходящих вакансий в пуле — нечего откликать.")
-            return 0
+            return None
         order_label = "по свежести" if self._order == "fresh" else "по релевантности"
         logger.info(
             "К отклику {}: топ {} из {} кандидатов (лучший score={:.3f})",
@@ -226,6 +238,7 @@ class ListingHunter:
             company_key(e) for e in self._store.employers_applied_today(self._profile)
         }
         handled = 0
+        fail_streak = 0
         for score, vid, _group, title, url, body, employer in ranked:
             if self._pause is not None:
                 await self._pause.wait_if_paused()
@@ -251,7 +264,9 @@ class ListingHunter:
             try:
                 if await self._handle_one(listing) and ckey:
                     applied_companies.add(ckey)
+                fail_streak = 0
             except AlreadyApplied:
+                fail_streak = 0
                 logger.info("↩️ Уже откликались ранее: {}", title)
                 self._store.record_application(
                     self._profile, vid, title, url, "already", None
@@ -278,6 +293,7 @@ class ListingHunter:
                 )
                 break
             except ResponseNeedsQuestions as e:
+                fail_streak = 0
                 logger.warning(
                     "❓ ВАКАНСИЯ С ВОПРОСАМИ (пропускаю): {}\n   причина: {}\n   {}",
                     title, e, url,
@@ -286,11 +302,13 @@ class ListingHunter:
                     self._profile, vid, title, url, "questions", None
                 )
             except LikelyRejection:
+                fail_streak = 0
                 logger.info("⚠️ hh прогнозирует отказ — пропускаю: {}", title)
                 self._store.record_application(
                     self._profile, vid, title, url, "skipped", None
                 )
             except ResponseUnavailable:
+                fail_streak = 0
                 self._store.mark_unavailable(self._profile, vid)
                 logger.info(
                     "🚫 hh: «{}» недоступна для отклика — помечаю снятой", title
@@ -302,6 +320,17 @@ class ListingHunter:
                     "✋ Без сопроводительного не откликаюсь: «{}» остаётся в пуле.",
                     title,
                 )
+            except SubmitNotFound:
+                # Письмо заполнено, а кнопки отправки нет — вёрстка/недогрузка,
+                # НЕ вина вакансии: не записываем, остаётся в пуле.
+                fail_streak += 1
+                if fail_streak >= _FAIL_STREAK_LIMIT:
+                    logger.error(
+                        "⛔ {} откликов подряд без кнопки отправки — похоже, hh сменил "
+                        "разметку. Прекращаю проход, пул не трогаю (см. дамп кнопок выше).",
+                        fail_streak,
+                    )
+                    break
             except PlaywrightError as e:
                 # Браузер/страница закрыты (остановка процесса) — НЕ вина вакансии:
                 # не помечаем failed, оставляем в пуле для повтора.
@@ -315,12 +344,37 @@ class ListingHunter:
                 self._store.record_application(
                     self._profile, vid, title, url, "failed", None
                 )
+                fail_streak += 1
+                if fail_streak >= _FAIL_STREAK_LIMIT:
+                    logger.error(
+                        "⛔ {} сбоев подряд — это системная поломка, а не вакансии. "
+                        "Прекращаю проход, чтобы не жечь пул.", fail_streak,
+                    )
+                    break
             except Exception:  # noqa: BLE001 — одна вакансия не должна ронять проход
                 logger.exception("Ошибка на вакансии '{}' — помечаю failed", title)
                 self._store.record_application(
                     self._profile, vid, title, url, "failed", None
                 )
+                fail_streak += 1
+                if fail_streak >= _FAIL_STREAK_LIMIT:
+                    logger.error(
+                        "⛔ {} сбоев подряд — это системная поломка, а не вакансии. "
+                        "Прекращаю проход, чтобы не жечь пул.", fail_streak,
+                    )
+                    break
             # Паузы между откликами нет: после отправки сразу берём следующую.
+        else:
+            # Прошли ВЕСЬ ранжированный список без транзиентного break (лимит/капча/LLM).
+            # Ничего не обработали → все кандидаты заблокированы на сегодня (company-dedup
+            # «вернётся завтра» / уже отработаны). Ждать 900с и перепроверять бессмысленно —
+            # сообщаем «пул исчерпан» (None), фаза завершается и ход идёт дальше.
+            if handled == 0:
+                logger.info(
+                    "Все кандидаты пула отработаны/заблокированы на сегодня — "
+                    "завершаю фазу откликов."
+                )
+                return None
 
         logger.info("Проход откликов завершён. Обработано: {}. История профиля: {}",
                     handled, self._store.stats(self._profile))
@@ -341,13 +395,34 @@ class ListingHunter:
         """Кандидаты пула, отсортированные по косинусу к резюме профиля (убыв.).
 
         Строки: (score, vacancy_id, group_name, title, url, body, employer).
-        Только обогащённые (enriched=1): у необогащённых вектор считан от карточки,
-        а не полного описания, и подбор врёт — на них НЕ откликаемся, а сообщаем
-        о них (лечится проходом enrich). Ниже порога min_similarity отсекаем.
+        Берём только вакансии групп ЭТОГО профиля (self._groups): в пуле могут
+        лежать строки чужих/старых групп (сканы до пер-профильного пула), и без
+        фильтра фулстак откликался бы на аналитика. Только обогащённые
+        (enriched=1): у необогащённых вектор считан от карточки, а не полного
+        описания, и подбор врёт — на них НЕ откликаемся, а сообщаем о них
+        (лечится проходом enrich). Ниже порога min_similarity отсекаем.
         При БЛИЗКИХ score (в пределах одной «полки» _TIE_BUCKET) выше ставим
         более свежие по дате публикации.
         """
         rows = self._store.candidates_for(self._profile)
+        if self._groups:
+            foreign = sum(1 for r in rows if r[1] not in self._groups)
+            if foreign:
+                logger.info(
+                    "Вне групп профиля (пропускаю): {} вакансий из пула.", foreign,
+                )
+            rows = [r for r in rows if r[1] in self._groups]
+        if self._title_stops:
+            def stopped(title: str | None) -> bool:
+                low = (title or "").lower()
+                return any(k in low for k in self._title_stops)
+
+            dropped = sum(1 for r in rows if stopped(r[2]))
+            if dropped:
+                logger.info(
+                    "Стоп-слова заголовка (пропускаю): {} вакансий из пула.", dropped,
+                )
+            rows = [r for r in rows if not stopped(r[2])]
         skipped = sum(1 for r in rows if not r[8])
         if skipped:
             logger.warning(
@@ -379,6 +454,10 @@ class ListingHunter:
         details = await self._adapter.read_listing_details(listing)
         jd = details or listing.body
 
+        # Форма отклика открывается ДО генерации письма: «уже откликались» /
+        # «пригласили» / вопросы / лимит вылетают отсюда, не тратя вызов LLM.
+        await self._adapter.open_response(listing)
+
         # Откликаемся на всё, что прошло поиск (URL) и ключевые слова — без
         # LLM-оценки релевантности. Отсев мусора — через exclude_keywords.
 
@@ -407,7 +486,7 @@ class ListingHunter:
                 return self._answerer.choose(question, options, jd)
             return self._answerer.answer(question, jd)
 
-        await self._adapter.respond_to_listing(listing, letter, answer_question)
+        await self._adapter.submit_response(listing, letter, answer_question)
         self._store.record_application(
             self._profile, listing.id, listing.title, listing.url, "applied", letter
         )

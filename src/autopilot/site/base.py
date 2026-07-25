@@ -33,6 +33,13 @@ class NoCoverLetterField(Exception):
     Отклик БЕЗ письма не отправляем; вакансию не записываем — остаётся в пуле."""
 
 
+class SubmitNotFound(Exception):
+    """Кнопка отправки отклика не появилась (сменилась вёрстка/селектор, страница
+    не догрузилась). Письмо уже заполнено, но отправить нечем. НЕ вина вакансии:
+    не помечаем failed — остаётся в пуле; серия таких подряд прекращает проход
+    (см. _FAIL_STREAK_LIMIT в tasks.listings)."""
+
+
 class CaptchaUnsolved(Exception):
     """hh увёл на капчу и её не решили за отведённое время. Глобальный стоп, а не
     проблема вакансии: сессия зафлагана, следующие отклики упрутся в ту же капчу.
@@ -127,8 +134,13 @@ class SiteAdapter(Protocol):
     async def read_search(self, url: str) -> list[Listing]: ...
     # Полное описание вакансии (открывается отдельно, напр. в новой вкладке).
     async def read_listing_details(self, listing: Listing) -> str: ...
+    # Открыть форму отклика и проверить состояние страницы (уже откликались /
+    # недоступна / лимит / вопросы) ДО генерации письма — все отказные исходы
+    # вылетают отсюда, LLM ещё не потрачен.
+    async def open_response(self, listing: Listing) -> None: ...
+    # Заполнить и отправить отклик на уже открытой open_response форме.
     # answer_question(вопрос, варианты) -> ответ. Для свободного текста варианты =
     # пустой список; для выбора — список вариантов, ответ должен быть одним из них.
-    async def respond_to_listing(
+    async def submit_response(
         self, listing: Listing, text: str, answer_question: Callable[[str, list[str]], str]
     ) -> None: ...

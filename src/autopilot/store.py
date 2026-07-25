@@ -118,9 +118,10 @@ CREATE TABLE IF NOT EXISTS events (
 );
 CREATE INDEX IF NOT EXISTS events_profile_ts ON events(profile, ts);
 CREATE TABLE IF NOT EXISTS profile_meta (
-    profile    TEXT PRIMARY KEY,
-    top_json   TEXT,
-    updated_at TEXT DEFAULT (datetime('now','localtime'))
+    profile      TEXT PRIMARY KEY,
+    top_json     TEXT,
+    ranked_count INTEGER NOT NULL DEFAULT 0,
+    updated_at   TEXT DEFAULT (datetime('now','localtime'))
 );
 """
 
@@ -228,6 +229,11 @@ class Store:
         if "unavailable" not in q_cols:
             self._conn.execute(
                 "ALTER TABLE queue ADD COLUMN unavailable INTEGER NOT NULL DEFAULT 0"
+            )
+        pm_cols = {r[1] for r in self._conn.execute("PRAGMA table_info(profile_meta)")}
+        if pm_cols and "ranked_count" not in pm_cols:
+            self._conn.execute(
+                "ALTER TABLE profile_meta ADD COLUMN ranked_count INTEGER NOT NULL DEFAULT 0"
             )
 
     def _applied_ids(self, profile: str) -> set[str]:
@@ -468,9 +474,9 @@ class Store:
 
     def candidates_to_enrich(self, profile: str, limit: int) -> list[tuple]:
         cur = self._conn.execute(
-            "SELECT vacancy_id, title, url FROM queue "
-            "WHERE profile = ? AND enriched = 0 AND unavailable = 0 "
-            "ORDER BY found_at DESC LIMIT ?",
+            f"SELECT q.vacancy_id, q.title, q.url FROM queue q "
+            f"WHERE {self._UNENRICHED_WHERE} "
+            "ORDER BY q.found_at DESC LIMIT ?",
             (profile, max(0, limit)),
         )
         return cur.fetchall()
@@ -507,9 +513,43 @@ class Store:
         if row is not None:
             self._collapse_group(profile, employer, row[0])
 
+    _UNENRICHED_WHERE = (
+        "q.profile = ? AND q.enriched = 0 AND q.unavailable = 0 "
+        "AND NOT EXISTS ("
+        "  SELECT 1 FROM applications a "
+        "  WHERE a.vacancy_id = q.vacancy_id AND a.profile = q.profile"
+        ")"
+    )
+
     def unenriched_count(self, profile: str) -> int:
         cur = self._conn.execute(
-            "SELECT COUNT(*) FROM queue WHERE profile = ? AND enriched = 0 AND unavailable = 0",
+            f"SELECT COUNT(*) FROM queue q WHERE {self._UNENRICHED_WHERE}",
+            (profile,),
+        )
+        return int(cur.fetchone()[0])
+
+    def pool_total(self, profile: str) -> int:
+        """Вся база вакансий профиля (пул целиком, включая обогащённые и снятые)."""
+        cur = self._conn.execute(
+            "SELECT COUNT(*) FROM queue WHERE profile = ?", (profile,)
+        )
+        return int(cur.fetchone()[0])
+
+    def found_today(self, profile: str) -> int:
+        """Сколько вакансий добавлено в пул профиля сегодня (по дате первой находки)."""
+        cur = self._conn.execute(
+            "SELECT COUNT(*) FROM queue "
+            "WHERE profile = ? AND date(found_at) = date('now','localtime')",
+            (profile,),
+        )
+        return int(cur.fetchone()[0])
+
+    def enriched_today(self, profile: str) -> int:
+        """Сколько вакансий профиля обогащено сегодня (по событиям enriched)."""
+        cur = self._conn.execute(
+            "SELECT COUNT(*) FROM events "
+            "WHERE profile = ? AND kind = 'enriched' "
+            "AND date(ts) = date('now','localtime')",
             (profile,),
         )
         return int(cur.fetchone()[0])
@@ -521,7 +561,9 @@ class Store:
         )
         return {row[0]: int(row[1]) for row in cur.fetchall()}
 
-    _EVENT_KINDS = ("applied", "reply", "captcha", "form_filled", "http_403", "expired")
+    _EVENT_KINDS = (
+        "applied", "reply", "captcha", "form_filled", "http_403", "expired", "enriched",
+    )
 
     def log_event(self, profile: str, kind: str) -> None:
         self._conn.execute(
@@ -548,15 +590,22 @@ class Store:
                 out[kind]["turn"] = int(turn)
         return out
 
-    def set_top(self, profile: str, titles: list[str]) -> None:
+    def set_top(self, profile: str, titles: list[str], ranked: int = 0) -> None:
         self._conn.execute(
-            "INSERT INTO profile_meta(profile, top_json, updated_at) "
-            "VALUES (?, ?, datetime('now','localtime')) "
+            "INSERT INTO profile_meta(profile, top_json, ranked_count, updated_at) "
+            "VALUES (?, ?, ?, datetime('now','localtime')) "
             "ON CONFLICT(profile) DO UPDATE SET "
-            "top_json = excluded.top_json, updated_at = excluded.updated_at",
-            (profile, json.dumps(titles, ensure_ascii=False)),
+            "top_json = excluded.top_json, ranked_count = excluded.ranked_count, "
+            "updated_at = excluded.updated_at",
+            (profile, json.dumps(titles, ensure_ascii=False), int(ranked)),
         )
         self._conn.commit()
+
+    def get_ranked_count(self, profile: str) -> int:
+        row = self._conn.execute(
+            "SELECT ranked_count FROM profile_meta WHERE profile = ?", (profile,)
+        ).fetchone()
+        return int(row[0]) if row else 0
 
     def get_top(self, profile: str) -> list[str]:
         row = self._conn.execute(
@@ -578,8 +627,8 @@ class Store:
     def new_by_group(self, profile: str, group_names: list[str]) -> list[dict]:
         counts = {
             row[0]: int(row[1]) for row in self._conn.execute(
-                "SELECT group_name, COUNT(*) FROM queue "
-                "WHERE profile = ? AND enriched = 0 AND unavailable = 0 GROUP BY group_name",
+                f"SELECT q.group_name, COUNT(*) FROM queue q "
+                f"WHERE {self._UNENRICHED_WHERE} GROUP BY q.group_name",
                 (profile,),
             )
         }
@@ -599,8 +648,12 @@ class Store:
             "expired": counts["expired"],
             "groups": self.new_by_group(profile, group_names),
             "unenriched": self.unenriched_count(profile),
+            "pool_total": self.pool_total(profile),
+            "found_today": self.found_today(profile),
+            "enriched_today": self.enriched_today(profile),
             "last_scan_date": self.last_scan_date(profile),
             "top": self.get_top(profile),
+            "ranked": self.get_ranked_count(profile),
             "applied_today": self.applied_today(profile),
             "daily_limit": daily_limit,
             "updated_at": now,

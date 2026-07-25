@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import asyncio
+import re
 
 from loguru import logger
 
@@ -26,6 +27,18 @@ _MAX_QA_TURNS = 8
 _NO_REPLY = "НЕ_ОТВЕЧАТЬ"
 # Префикс ключа «на этот вопрос уже ЖАЛИ кнопку» (в дополнение к «отвечали текстом»).
 _BTN_PREFIX = "BTN|"
+
+_DASH_CONNECTOR = re.compile(r"\s+[—–]\s+")
+_DASH_ANY = re.compile(r"[—–]")
+
+
+def dedash(text: str) -> str:
+    """Убрать тире — главный признак «писала нейросеть». Тире-связку между словами
+    («опыт — большой») меняем на запятую, одиночные тире у краёв просто снимаем.
+    Дефисы в словах (React-разработчик) и числах не трогаем."""
+    text = _DASH_CONNECTOR.sub(", ", text)
+    text = _DASH_ANY.sub("", text)
+    return re.sub(r"[ \t]{2,}", " ", text).strip()
 
 
 class DialogResponder:
@@ -133,6 +146,7 @@ class DialogResponder:
             self._store.mark_message(last.id)
             return False
 
+        reply = dedash(reply)
         approved = await self._guard.allow(
             kind="ответ в чат", context=last.text, proposed=reply
         )

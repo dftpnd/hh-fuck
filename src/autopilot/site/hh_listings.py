@@ -5,6 +5,7 @@
 """
 from __future__ import annotations
 
+import asyncio
 import random
 from typing import Awaitable, Callable
 
@@ -21,9 +22,18 @@ from .base import (
     NoCoverLetterField,
     ResponseNeedsQuestions,
     ResponseUnavailable,
+    SubmitNotFound,
 )
 from .hh_captcha import is_captcha, wait_out_captcha
 from .hh_selectors import Sel, match_option, vacancy_id
+
+# Только формы с «вы/вас/ваш»: голое «уже отклик…» матчится на счётчик hh
+# «уже откликнулись N человек» (страница вакансии, куда hh редиректит например
+# при предупреждении о другой стране) и давало ложные already.
+RESPONDED_PATTERN = (
+    "вы откликнулись|вы уже отклика|ваш отклик"
+    "|вас пригласили|вам отказали|смотреть отклик"
+)
 
 
 class HhListingsOps:
@@ -160,9 +170,10 @@ class HhListingsOps:
         finally:
             await page.close()
 
-    async def respond_to_listing(
-        self, listing: Listing, text: str, answer_question: Callable[[str], str]
-    ) -> None:
+    async def open_response(self, listing: Listing) -> None:
+        """Открыть форму отклика и проверить состояние страницы ДО генерации письма:
+        капча/недоступна/лимит/уже откликались/прогноз отказа/вопросы работодателя.
+        Все «не откликаемся»-исходы вылетают отсюда — LLM ещё не тратился."""
         vid = listing.id if listing.id.isdigit() else vacancy_id(listing.url)
         await self._page.goto(
             Sel.response_url.format(vid=vid), wait_until="domcontentloaded"
@@ -195,28 +206,81 @@ class HhListingsOps:
             raise DailyLimitReached(listing.title)
 
         # Уже откликались (нет в нашей БД) — hh не покажет форму → мягкий пропуск.
-        if await self._already_responded():
-            logger.info("hh: на '{}' уже был отклик — пропускаю", listing.title)
-            raise AlreadyApplied(listing.title)
+        # Плашка и форма рендерятся клиентским JS с задержкой: одиночная проверка
+        # гонялась с рендером и пропускала плашку (25.07 — повторные письма-черновики),
+        # поэтому ждём, что появится ЛИБО плашка, ЛИБО признак формы.
+        await self._wait_already_or_form(listing)
 
         # hh сам прогнозирует отказ («Скорее всего, будет отказ») — не тратим отклик.
         if await self._likely_rejection():
             logger.info("hh: hh прогнозирует отказ на '{}' — пропускаю", listing.title)
             raise LikelyRejection(listing.title)
 
-        # Работодатель требует ответить на вопросы («Vacancy response: to apply, you
-        # must answer a few questions») — не гадаем ответы через LLM, пропускаем сразу,
-        # не тратя ни письмо, ни отклик.
-        if await self._page.locator(Sel.task_block).count() > 0:
-            logger.info("hh: у '{}' вопросы работодателя — пропускаю", listing.title)
-            raise ResponseNeedsQuestions(listing.title)
+        # Вопросы работодателя вакансию НЕ пропускают: их заполняет submit_response
+        # (_fill_questions), а решает штатный submit-гейт — обязательный без ответа
+        # оставит кнопку неактивной и отклик мягко пропустится.
 
+    async def _wait_already_or_form(self, listing: Listing) -> None:
+        """До ~5с опрашиваем страницу — что появится раньше:
+
+        * признак состоявшегося отклика → AlreadyApplied. Два маркера: текстовая
+          плашка («вы откликнулись»/«пригласили»/«отказали») и DOM-кнопка чата по
+          отклику (open-vacancy-chat) — она надёжнее текста и ловит состояния с
+          неизвестной формулировкой плашки;
+        * признак формы (кнопка отправки/поле письма/вопросы) → продолжаем отклик;
+        * модалка «вакансия в другой стране» → жмём «Все равно откликнуться» и
+          ждём форму дальше (hh редиректит на страницу вакансии с предупреждением,
+          отклик открывается только после подтверждения).
+
+        Ничего не появилось за весь таймаут — страница в неизвестном состоянии:
+        НЕ тратим LLM и не заполняем вслепую — мягкий пропуск (SubmitNotFound),
+        вакансия остаётся в пуле, серия таких подряд прекращает проход."""
+        for _ in range(10):
+            already = await self._page_says_responded() or (
+                await self._page.locator(Sel.response_chat_link).count() > 0
+            )
+            if already:
+                logger.info("hh: на '{}' уже был отклик — пропускаю", listing.title)
+                raise AlreadyApplied(listing.title)
+            if await self._page.locator(Sel.relocation_confirm).count() > 0:
+                logger.info(
+                    "hh: '{}' в другой стране — подтверждаю «Все равно откликнуться»",
+                    listing.title,
+                )
+                await self._page.locator(Sel.relocation_confirm).first.click()
+                await self._page.wait_for_timeout(500)
+                continue
+            for sel in (Sel.letter_submit, Sel.letter_toggle, Sel.task_block):
+                if await self._page.locator(sel).count() > 0:
+                    return
+            await self._page.wait_for_timeout(500)
+        logger.warning(
+            "hh: на форме '{}' не появились ни плашка, ни поля — пропускаю без "
+            "отклика. Кнопки на странице: {}", listing.title, await self._dump_buttons(),
+        )
+        raise SubmitNotFound(listing.title)
+
+    async def submit_response(
+        self, listing: Listing, text: str,
+        answer_question: Callable[[str, list[str]], str],
+    ) -> None:
+        """Заполнить и отправить отклик на УЖЕ открытой open_response форме: письмо +
+        вопросы работодателя (если есть). Обязательный неотвеченный вопрос оставит
+        кнопку неактивной — тогда submit-гейт ниже мягко пропустит вакансию."""
         # Возможная модалка «другой регион/резюме» — подтверждаем.
         await self._click_if_present(Sel.relocation_confirm, timeout=2000)
         await self._fill_letter_or_raise(listing, text)
+        await self._fill_questions(listing, answer_question)
 
         submit = self._page.locator(Sel.letter_submit).first
-        await submit.wait_for(state="visible", timeout=5000)
+        try:
+            await submit.wait_for(state="visible", timeout=5000)
+        except PWTimeout:
+            logger.warning(
+                "hh: кнопка отправки не появилась для '{}' — отклик НЕ отправлен. "
+                "Кнопки на странице: {}", listing.title, await self._dump_buttons(),
+            )
+            raise SubmitNotFound(listing.title) from None
         # Даём кнопке до ~3с включиться (валидация асинхронная). Не активна — пропускаем.
         for _ in range(6):
             if await submit.is_enabled():
@@ -265,12 +329,24 @@ class HhListingsOps:
         except Exception:  # noqa: BLE001
             return "не удалось прочитать"
 
-    async def _already_responded(self) -> bool:
-        """На странице отклика видно, что мы уже откликались на эту вакансию."""
+    async def _dump_buttons(self) -> str:
+        """data-qa видимых кнопок страницы — диагностика для обновления селектора submit."""
         try:
             return await self._page.evaluate(
-                r"()=>/вы откликнулись|уже отклик|отклик отправлен|отклик уже отправлен/i"
-                r".test(document.body.innerText||'')"
+                "()=>[...document.querySelectorAll('button,[role=button]')]"
+                ".filter(b=>b.offsetWidth||b.offsetHeight)"
+                ".map(b=>`${b.dataset.qa||''}|${(b.innerText||'').trim().slice(0,30)}`)"
+                ".join('; ') || 'нет ни одной'"
+            )
+        except Exception:  # noqa: BLE001
+            return "не удалось прочитать"
+
+    async def _page_says_responded(self) -> bool:
+        """Текстовая плашка «мы уже откликались» (включая ответ работодателя:
+        «Вас пригласили» / «Вам отказали» — это тоже состоявшийся отклик)."""
+        try:
+            return await self._page.evaluate(
+                f"()=>/{RESPONDED_PATTERN}/i.test(document.body.innerText||'')"
             )
         except Exception:  # noqa: BLE001
             return False
@@ -306,22 +382,33 @@ class HhListingsOps:
         if n == 0:
             return
         logger.info("hh: вопросов работодателя на '{}': {}", listing.title, n)
-        # Нерешённые вопросы НЕ рвут отклик сразу: заполняем всё, что можем, а решает
-        # штатный submit-гейт. Если пропущенный вопрос необязателен — hh даст отправить;
-        # если обязателен — кнопка не активируется и respond_to_listing бросит
-        # ResponseNeedsQuestions. Так один странный (часто необязательный) вопрос не
-        # выбрасывает целую подходящую вакансию.
-        unresolved: list[str] = []
+        # Фаза 1 — читаем все вопросы из DOM (быстро). Фаза 2 — ответы LLM для всех
+        # вопросов КОНКУРЕНТНО (на форме с несколькими вопросами это одна задержка
+        # вместо N последовательных). Фаза 3 — заполняем DOM.
+        specs = []
         for i in range(n):
             block = blocks.nth(i)
             question = await self._question_text(block)
             options = block.locator(Sel.task_option)
             m = await options.count()
+            texts = [(await options.nth(j).inner_text()).strip() for j in range(m)]
+            specs.append((block, question, texts))
+
+        answers = await asyncio.gather(
+            *(asyncio.to_thread(answer_question, q, texts) for _b, q, texts in specs)
+        )
+
+        # Нерешённые вопросы НЕ рвут отклик сразу: заполняем всё, что можем, а решает
+        # штатный submit-гейт. Если пропущенный вопрос необязателен — hh даст отправить;
+        # если обязателен — кнопка не активируется и submit_response бросит
+        # ResponseNeedsQuestions. Так один странный (часто необязательный) вопрос не
+        # выбрасывает целую подходящую вакансию.
+        unresolved: list[str] = []
+        for (block, question, texts), chosen in zip(specs, answers):
+            options = block.locator(Sel.task_option)
 
             # 1) выбор варианта (радио) — приоритетнее: рядом бывает скрытая textarea «другое».
-            if m > 0:
-                texts = [(await options.nth(j).inner_text()).strip() for j in range(m)]
-                chosen = answer_question(question, texts)
+            if texts:
                 idx = match_option(chosen, texts)
                 if idx < 0:
                     logger.warning(
@@ -337,9 +424,8 @@ class HhListingsOps:
             # 2) свободный текст (видимая textarea)
             textarea = block.locator("textarea").first
             if await textarea.count() > 0 and await textarea.is_visible():
-                answer = answer_question(question, [])
-                await textarea.fill(answer)
-                logger.info("hh: [текст] «{}» -> «{}»", question[:55], answer[:80])
+                await textarea.fill(chosen)
+                logger.info("hh: [текст] «{}» -> «{}»", question[:55], chosen[:80])
                 continue
 
             logger.warning("hh: [пропуск] неизвестный тип вопроса «{}»", question[:55])

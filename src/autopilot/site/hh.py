@@ -86,7 +86,10 @@ class HhAdapter:
     async def read_listing_details(self, listing: Listing) -> str:
         return await self._listings.read_listing_details(listing)
 
-    async def respond_to_listing(
+    async def open_response(self, listing: Listing) -> None:
+        await self._listings.open_response(listing)
+
+    async def submit_response(
         self, listing: Listing, text: str, answer_question: Callable[[str], str]
     ) -> None:
-        await self._listings.respond_to_listing(listing, text, answer_question)
+        await self._listings.submit_response(listing, text, answer_question)

@@ -15,7 +15,9 @@ from . import chat_rules
 # Deep-link на конкретный диалог. Если hh не открывает чат по id — сменить здесь
 # на "https://hh.ru/chat" (список диалогов).
 _CHAT_URL = "https://hh.ru/chat/{id}"
-_QUOTE_MAX = 200
+# Цитата шлётся ЦЕЛИКОМ (обрезка мешала читать длинные ответы работодателя);
+# потолок — только чтобы не упереться в лимит сообщения Telegram (4096).
+_QUOTE_MAX = 3500
 
 
 class OutcomeNotifier:
@@ -71,7 +73,7 @@ class OutcomeNotifier:
         ]
         form_link = None
         if last is not None and last.author != "me" and (last.text or "").strip():
-            quote = last.text.strip().replace("\n", " ")
+            quote = last.text.strip()
             if len(quote) > _QUOTE_MAX:
                 quote = quote[:_QUOTE_MAX] + "…"
             lines.append(f"«{quote}»")

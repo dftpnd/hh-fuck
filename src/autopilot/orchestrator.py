@@ -22,6 +22,12 @@ from .tasks.notifier import OutcomeNotifier
 from .tasks.positive import PositiveClassifier
 
 
+def captcha_target(settings: Settings, bundle: SiteBundle) -> str:
+    """chat_id для предупреждения о капче: всегда оператор (captcha_chat_id / dftpnd),
+    а не персона профиля. Пусто → откат на per-profile chat_id профиля."""
+    return settings.captcha_chat_id or bundle.telegram_chat_id
+
+
 async def _build(
     session: BrowserSession,
     settings: Settings,
@@ -37,11 +43,15 @@ async def _build(
         )
     transport = TelegramNotifier(settings.telegram_bot_token, bundle.telegram_chat_id)
     data_dir = settings.db_path.parent
+    captcha_tx = TelegramNotifier(
+        settings.telegram_bot_token,
+        captcha_target(settings, bundle),
+    )
 
     async def ping_captcha() -> None:
         store.log_event(settings.profile_name, "captcha")
-        if transport.enabled and notifications_enabled(data_dir):
-            await transport.send(
+        if captcha_tx.enabled and notifications_enabled(data_dir):
+            await captcha_tx.send(
                 f"🔒 [{settings.profile_name}] hh: капча в откликах. "
                 "Реши её в открытом браузере — жду тебя."
             )
@@ -72,8 +82,9 @@ async def _build(
         form_facts=bundle.form_facts, pause_gate=pause_gate, notifier=notifier,
         profile=settings.profile_name,
     )
-    # Allow-list групп профиля: сверяем с реальными группами конфига и громко предупреждаем
-    # о неизвестных именах (опечатка в оверлее → профиль молча не берёт ничего).
+    # Группы откликов профиля: явный allow-list из оверлея (bundle.groups), а без него —
+    # собственные поиски профиля (site.listings_urls). Ранжирование не берёт из пула
+    # строки чужих групп, даже если они там остались от старых сканов.
     known = {g.name for g in bundle.site.groups()}
     unknown = [g for g in bundle.groups if g not in known]
     if unknown:
@@ -82,6 +93,7 @@ async def _build(
             "Доступны: {}",
             settings.profile_name, ", ".join(unknown), ", ".join(sorted(known)),
         )
+    apply_groups = bundle.groups or [g.name for g in bundle.site.groups()]
     listings = ListingHunter(
         adapter, brain, store, guard, bundle.prompts, bundle.listings_filter,
         reviewer, answerer,
@@ -90,7 +102,7 @@ async def _build(
         profile_text=bundle.profile,
         min_similarity=settings.min_similarity,
         apply_order=settings.apply_order,
-        groups=bundle.groups,
+        groups=apply_groups,
         pause_gate=pause_gate,
     )
     return chat, listings, store
@@ -197,14 +209,18 @@ async def run_enrich(settings: Settings, bundle: SiteBundle) -> None:
     """
     gate = _install_pause_gate()
     store = Store(settings.db_path)
-    notifier = TelegramNotifier(settings.telegram_bot_token, bundle.telegram_chat_id)
+    notifier = TelegramNotifier(
+        settings.telegram_bot_token,
+        captcha_target(settings, bundle),
+    )
     notify_on = notifications_enabled(settings.db_path.parent)
 
     async def _ping_captcha() -> None:
         store.log_event(settings.profile_name, "captcha")
         if notify_on and notifier.enabled:
             await notifier.send(
-                "🔒 hh-обогащение: капча. Реши её в открытом браузере — жду тебя."
+                f"🔒 [{settings.profile_name}] hh-обогащение: капча. "
+                "Реши её в открытом браузере — жду тебя."
             )
 
     async with BrowserSession(
@@ -294,7 +310,16 @@ async def run_forever(settings: Settings, bundle: SiteBundle, *, phase: str) -> 
                 logger.info("Автопилот запущен: только чат. dry_run={}", settings.dry_run)
                 while True:
                     await gate.wait_if_paused()  # не начинать проход, стоя на паузе
-                    await _safe(chat.run_once)()
+                    acted = None
+                    try:
+                        acted = await chat.run_once()
+                    except Exception:  # noqa: BLE001 — проход не должен ронять процесс
+                        logger.exception("Ошибка в проходе чата — продолжаю")
+                    if acted == 0:
+                        # Целый проход без единого ответа — чат разобран. Выходим:
+                        # виджет увидит завершение процесса и поведёт ход дальше.
+                        logger.info("Чат разобран — отвечать нечего, завершаю фазу чата.")
+                        return
                     await asyncio.sleep(bundle.site.chat_poll_seconds)
             else:  # apply
                 logger.info(
@@ -305,9 +330,14 @@ async def run_forever(settings: Settings, bundle: SiteBundle, *, phase: str) -> 
                     await gate.wait_if_paused()  # не начинать проход, стоя на паузе
                     handled = 0
                     try:
-                        handled = await listings.apply_from_queue() or 0
+                        handled = await listings.apply_from_queue()
                     except Exception:  # noqa: BLE001 — проход не должен ронять процесс
                         logger.exception("Ошибка в проходе откликов — продолжаю")
+                    if handled is None:
+                        # Пул пуст — фазе нечего делать. Выходим: виджет увидит
+                        # завершение процесса и поведёт ход дальше (чат → ротация).
+                        logger.info("Пул пуст — завершаю фазу откликов.")
+                        return
                     gap = _LISTINGS_GAP_S if handled else bundle.site.listings_poll_seconds
                     await asyncio.sleep(gap)
         finally:

@@ -78,6 +78,9 @@ class _FakeAdapter:
     async def read_listing_details(self, listing):
         return "полное описание rust"
 
+    async def open_response(self, listing):
+        pass
+
 
 class _RaisingBrain:
     def complete(self, system, user):

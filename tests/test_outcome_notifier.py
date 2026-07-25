@@ -207,3 +207,14 @@ def test_failed_send_not_deduped(tmp_path):
     finally:
         store.close()
     assert len(tr.sent) == 2
+
+
+def test_quote_sent_in_full_with_newlines(tmp_path):
+    tr = FakeTransport()
+    n, _ = _notifier(tmp_path, tr, YesPositive())
+    long_text = "Здравствуйте!\nЭто длинное сообщение работодателя. " + "Детали. " * 100
+    asyncio.run(n.consider_message(Entry(), Msg(text=long_text)))
+    sent = tr.sent[0]
+    assert sent.count("Детали.") == 100, "текст сообщения не должен обрезаться"
+    assert "Здравствуйте!\nЭто длинное" in sent, "переносы строк сохраняются"
+    assert "…»" not in sent

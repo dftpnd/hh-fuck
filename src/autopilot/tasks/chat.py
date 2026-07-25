@@ -82,8 +82,10 @@ class ChatResponder:
     async def cleanup_stale(self, dry_run: bool = False) -> list:
         return await self._cleaner.cleanup_stale(dry_run)
 
-    async def run_once(self) -> None:
-        """Два инкрементальных прохода по списку диалогов:
+    async def run_once(self) -> int:
+        """Два инкрементальных прохода по списку диалогов. Возвращает число
+        обработанных диалогов за оба прохода: 0 = чат разобран, фазе чата больше
+        нечего делать (run_forever на этом завершает процесс — ход идёт дальше).
 
         1) фильтр «только непрочитанные» ВКЛ — СНАЧАЛА они: этим точно нужен ответ.
            БЕЗ отсечки по возрасту и БЕЗ дедупа по отпечатку — открываем и отвечаем на
@@ -112,6 +114,7 @@ class ChatResponder:
         logger.info("Чат [все ≤2д]: просмотрено {}, обработано {}, без изменений {}",
                     seen2, acted2, skipped2)
         logger.info("Статусы БД: {}", self._store.chat_states())
+        return acted1 + acted2
 
     async def _sweep(self, *, skip_old: bool, use_fingerprint: bool) -> tuple[int, int, int]:
         """Один инкрементальный проход по СЕЙЧАС отфильтрованному списку диалогов.

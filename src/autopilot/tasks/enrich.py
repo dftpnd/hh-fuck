@@ -76,6 +76,7 @@ class PoolEnricher:
             self._store.enrich_row(
                 self._profile, vid, body, published or None, embed.to_blob(vec), employer
             )
+            self._store.log_event(self._profile, "enriched")
             done += 1
             logger.info("✅ Обогащено ({}): {} · дата {}", done, title, published or "—")
             await self._pace()

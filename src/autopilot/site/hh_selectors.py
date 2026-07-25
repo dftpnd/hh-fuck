@@ -42,6 +42,7 @@ class Sel:
         "textarea[name='letter']"
     )
     letter_submit = "[data-qa='vacancy-response-submit-popup']"
+    response_chat_link = "[data-qa='open-vacancy-chat']"
     relocation_confirm = "[data-qa='relocation-warning-confirm']"
 
     # Вопросы работодателя: блок, текст вопроса, варианты (радио) — label[data-qa='cell'].

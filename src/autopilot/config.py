@@ -69,6 +69,11 @@ class Settings(BaseSettings):
     # Пустой токен → уведомления выключены. Адресат (chat_id) — per-profile в YAML.
     telegram_bot_token: str = ""
 
+    # Капчу решает ЖИВОЙ оператор в браузере, а не персона профиля, поэтому её
+    # предупреждение всегда шлём сюда (dftpnd / профиль fullstack), независимо от
+    # того, на каком профиле капча всплыла. Пусто → откат на per-profile chat_id.
+    captcha_chat_id: str = "505943801"
+
 
 class Selectors(BaseModel):
     chat_thread: str
@@ -139,6 +144,10 @@ class SiteConfig(BaseModel):
 class ListingsFilter(BaseModel):
     include_keywords: list[str] = []
     exclude_keywords: list[str] = []
+    # Стоп-слова по ЗАГОЛОВКУ для откликов из пула: junior/QA/стажёр лексически
+    # близки к резюме (эмбеддинг их не отсекает), а по заголовку режутся точно —
+    # сеньорская вакансия с «менторить джунов» в теле не страдает.
+    exclude_title_keywords: list[str] = []
     max_per_run: int = 5
     # Не откликаться больше N раз за сутки (анти-спам, человекоподобие).
     daily_limit: int = 30

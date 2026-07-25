@@ -60,7 +60,7 @@ def test_apply_pings_and_waits_out_captcha(monkeypatch):
     ops = _OpsStoppedAfterCaptcha(page, None, on_captcha=lambda: _record(pinged))
 
     with pytest.raises(_ReachedDailyLimit):
-        asyncio.run(ops.respond_to_listing(_listing(), "письмо", lambda q, o: ""))
+        asyncio.run(ops.open_response(_listing()))
 
     assert pinged == [1], "капча в откликах должна пинговать в TG"
 
@@ -72,4 +72,4 @@ def test_apply_raises_when_captcha_unsolved(monkeypatch):
     ops = _OpsStoppedAfterCaptcha(page, None)
 
     with pytest.raises(CaptchaUnsolved):
-        asyncio.run(ops.respond_to_listing(_listing(), "письмо", lambda q, o: ""))
+        asyncio.run(ops.open_response(_listing()))

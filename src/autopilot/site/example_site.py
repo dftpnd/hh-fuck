@@ -106,13 +106,15 @@ class ExampleSiteAdapter:
         # У шаблонного адаптера нет отдельной страницы вакансии — отдаём body.
         return listing.body
 
-    async def respond_to_listing(
+    async def open_response(self, listing: Listing) -> None:
+        # У шаблонного адаптера нет предварительных проверок состояния страницы.
+        if listing.url:
+            await self._page.goto(listing.url, wait_until="domcontentloaded")
+
+    async def submit_response(
         self, listing: Listing, text: str, answer_question=None
     ) -> None:
         # У шаблонного адаптера вопросы работодателя не поддержаны (answer_question игнор).
-        # открываем карточку и отправляем отклик
-        if listing.url:
-            await self._page.goto(listing.url, wait_until="domcontentloaded")
         await self._page.click(self._sel.listing_respond_button)
         await self._page.fill(self._sel.listing_response_input, text)
         await self._page.click(self._sel.listing_response_submit)
