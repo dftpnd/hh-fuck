@@ -76,11 +76,19 @@ def _normalize(text: str) -> str:
     return re.sub(r"[\s\u00a0]+", " ", (text or "").strip().strip(".,;:!?«»\"'")).lower()
 
 
+MIN_SUBSTRING_MATCH = 4
+
+
 def match_option(value: str, options: list[str]) -> str:
     """Подпись варианта из options, соответствующая ответу LLM. Пустая строка — не нашлось.
 
     Playwright требует ТОЧНОЙ подписи; LLM легко добавит точку в конце или сменит
-    регистр, и строгий select_option висит до таймаута и роняет весь прогон."""
+    регистр, и строгий select_option висит до таймаута и роняет весь прогон.
+
+    Порядок: точное совпадение → нормализованное → вхождение. Последняя ступень
+    осторожная: короче MIN_SUBSTRING_MATCH символов не считается (иначе «Да»
+    попадает в «Дальний Восток»), и годится только ОДИН кандидат — при двух
+    вариант не угадывается, а отклоняется."""
     if not options:
         return value
     if value in options:
@@ -91,11 +99,15 @@ def match_option(value: str, options: list[str]) -> str:
     for option in options:
         if _normalize(option) == norm:
             return option
+    hits = []
     for option in options:
         opt = _normalize(option)
-        if opt and (opt in norm or norm in opt):
-            return option
-    return ""
+        if not opt:
+            continue
+        shorter = min(len(opt), len(norm))
+        if shorter >= MIN_SUBSTRING_MATCH and (opt in norm or norm in opt):
+            hits.append(option)
+    return hits[0] if len(hits) == 1 else ""
 
 
 async def _select(handle, el: dict, value: str) -> None:

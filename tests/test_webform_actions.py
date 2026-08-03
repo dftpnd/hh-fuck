@@ -214,3 +214,16 @@ def test_apply_upload_sends_cv_path():
 def test_apply_missing_ref_touches_nothing():
     page, _ = _apply({"action": "fill", "ref": 42}, _els())
     assert page.calls == []
+
+
+def test_match_option_does_not_guess_short_answer_inside_long_option():
+    """«Да» не должно превращаться в «Дальний Восток» — лучше отказ, чем чужой ответ."""
+    assert match_option("Да", ["Дальний Восток", "Москва"]) == ""
+
+
+def test_match_option_still_exact_matches_short_answer():
+    assert match_option("Да", ["Да", "Нет"]) == "Да"
+
+
+def test_match_option_refuses_ambiguous_substring():
+    assert match_option("Разработчик", ["Разработчик Python", "Разработчик Go"]) == ""
