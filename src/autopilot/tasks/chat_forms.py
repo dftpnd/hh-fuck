@@ -24,6 +24,48 @@ _DEFAULT_FACTS = (
 )
 
 
+class FieldAnswerer:
+    """Значение ОДНОГО поля анкеты от лица кандидата (LLM+факты). kind: 'text'|'choice'.
+
+    Общая логика между боевым чат-пайплайном (FormHandler) и отладочной командой
+    `autopilot fill-form` — обе должны отвечать на поля формы одинаково, иначе
+    живая проверка перед включением боевого пути ничего не гарантирует."""
+
+    def __init__(self, brain: QwenBrain, prompts: Prompts, facts: str = "") -> None:
+        self._brain = brain
+        self._prompts = prompts
+        self._facts = facts or _DEFAULT_FACTS  # личные факты — из конфига form_facts
+
+    def __call__(self, question: str, options: list[str], kind: str) -> str:
+        if kind == "choice" and options:
+            return self._brain.complete(
+                system=self._prompts.chat_system,
+                user=(
+                    f"Поле-выбор в анкете: «{question}».\n"
+                    f"Варианты: {' | '.join(options)}\n"
+                    f"Данные кандидата: {self._facts}\n"
+                    "Верни РОВНО текст одного подходящего варианта, без пояснений."
+                ),
+            )
+        reply = self._brain.complete(
+            system=self._prompts.chat_system,
+            user=(
+                f"Заполни ОДНО поле анкеты работодателя. Название/вопрос поля: «{question}».\n"
+                f"Данные кандидата: {self._facts}\n"
+                "Верни ТОЛЬКО значение этого поля — коротко, на языке вопроса, БЕЗ повтора "
+                "вопроса, без пояснений и без лишних данных. Если поле просит только имя — "
+                "верни только имя; только контакт — только нужный контакт. "
+                "Поле НЕЛЬЗЯ оставлять пустым (форма не отправится). Если точных данных нет — "
+                "дай короткое ПРАВДОПОДОБНОЕ значение по смыслу (импровизируй разумно, в духе "
+                "профиля). Если совсем никак — поставь прочерк «—»."
+            ),
+        )
+        val = (reply or "").strip()
+        if not val or _FORM_SKIP in val.upper():
+            return "—"  # обязательное поле не должно быть пустым
+        return val
+
+
 class FormHandler:
     def __init__(
         self, adapter: SiteAdapter, brain: QwenBrain, store: Store, prompts: Prompts,
@@ -36,10 +78,10 @@ class FormHandler:
         self._prompts = prompts
         self._form_submit = form_submit
         self._cv_path = cv_path
-        self._facts = facts or _DEFAULT_FACTS  # личные факты — из конфига form_facts
         self._profile = profile
         self._notify = notifier
         self._shot_dir = shot_dir
+        self._answerer = FieldAnswerer(brain, prompts, facts)
 
     async def handle(self, chat_id: str, form_url: str, entry=None) -> str:
         """Заполнить (и, если разрешено, отправить) форму. Один раз на чат. Возвращает
@@ -111,31 +153,4 @@ class FormHandler:
             logger.exception("Не удалось отписать в чат {} про заполненную форму", chat_id)
 
     def _answer(self, question: str, options: list[str], kind: str) -> str:
-        """Значение ОДНОГО поля анкеты от лица кандидата (LLM+факты). kind: 'text'|'choice'."""
-        if kind == "choice" and options:
-            return self._brain.complete(
-                system=self._prompts.chat_system,
-                user=(
-                    f"Поле-выбор в анкете: «{question}».\n"
-                    f"Варианты: {' | '.join(options)}\n"
-                    f"Данные кандидата: {self._facts}\n"
-                    "Верни РОВНО текст одного подходящего варианта, без пояснений."
-                ),
-            )
-        reply = self._brain.complete(
-            system=self._prompts.chat_system,
-            user=(
-                f"Заполни ОДНО поле анкеты работодателя. Название/вопрос поля: «{question}».\n"
-                f"Данные кандидата: {self._facts}\n"
-                "Верни ТОЛЬКО значение этого поля — коротко, на языке вопроса, БЕЗ повтора "
-                "вопроса, без пояснений и без лишних данных. Если поле просит только имя — "
-                "верни только имя; только контакт — только нужный контакт. "
-                "Поле НЕЛЬЗЯ оставлять пустым (форма не отправится). Если точных данных нет — "
-                "дай короткое ПРАВДОПОДОБНОЕ значение по смыслу (импровизируй разумно, в духе "
-                "профиля). Если совсем никак — поставь прочерк «—»."
-            ),
-        )
-        val = (reply or "").strip()
-        if not val or _FORM_SKIP in val.upper():
-            return "—"  # обязательное поле не должно быть пустым
-        return val
+        return self._answerer(question, options, kind)

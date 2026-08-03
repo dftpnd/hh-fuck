@@ -260,27 +260,15 @@ async def run_enrich(settings: Settings, bundle: SiteBundle) -> None:
 
 
 async def run_fill_form(settings: Settings, bundle: SiteBundle, url: str, submit: bool) -> None:
-    """Разовый прогон агента по форме — для отладки на живых сайтах без ожидания письма."""
+    """Разовый прогон агента по форме — для отладки на живых сайтах без ожидания письма.
+
+    Ответы на поля идут через тот же FieldAnswerer, что и боевой чат-пайплайн
+    (FormHandler), чтобы живая проверка отражала то, что реально уйдёт работодателю."""
     from .site.webform import fill_web_form
+    from .tasks.chat_forms import FieldAnswerer
 
     brain = QwenBrain(settings)
-    facts = bundle.form_facts or ""
-
-    def answer(question: str, options: list[str], kind: str) -> str:
-        if kind == "choice" and options:
-            return brain.complete(
-                system=bundle.prompts.chat_system,
-                user=(f"Поле-выбор в анкете: «{question}».\n"
-                      f"Варианты: {' | '.join(options)}\n"
-                      f"Данные кандидата: {facts}\n"
-                      "Верни РОВНО текст одного подходящего варианта, без пояснений."),
-            )
-        return brain.complete(
-            system=bundle.prompts.chat_system,
-            user=(f"Заполни ОДНО поле анкеты. Вопрос: «{question}».\n"
-                  f"Данные кандидата: {facts}\n"
-                  "Верни ТОЛЬКО значение поля, без пояснений."),
-        )
+    answer = FieldAnswerer(brain, bundle.prompts, bundle.form_facts or "")
 
     async with BrowserSession(
         settings.browser_profile_dir, settings.headless, settings.browser_slow_mo_ms
