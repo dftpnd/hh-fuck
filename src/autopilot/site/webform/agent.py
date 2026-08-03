@@ -1,0 +1,98 @@
+"""Цикл LLM-агента: снимок → одно действие → снимок → … до отправки или тупика.
+
+Про Playwright не знает ничего: страница приходит парой корутин snap/act, поэтому
+цикл целиком проверяется юнит-тестами на фейках.
+"""
+from __future__ import annotations
+
+from loguru import logger
+
+from .actions import parse_action, validate
+from .snapshot import render, trim
+
+MAX_STEPS = 25
+
+SYSTEM_PROMPT = (
+    "Ты заполняешь анкету кандидата на сайте работодателя. На каждом шаге тебе дают "
+    "нумерованный список интерактивных элементов страницы. Верни РОВНО один JSON-объект "
+    "и ничего больше: {\"action\": \"...\", \"ref\": N}.\n"
+    "Действия: fill — вписать текст в поле; choose — выбрать вариант; check — отметить "
+    "галочку; upload — загрузить резюме в поле файла; click — нажать кнопку или ссылку "
+    "(в том числе «Откликнуться», «Далее», «Отправить»); done — работа закончена.\n"
+    "Текст полей придумывать не нужно: его подставит система, твоё дело — выбрать ref.\n"
+    "Сначала заполни обязательные поля, потом жми отправку. Если формы на странице нет, "
+    "нажми кнопку, которая к ней ведёт. Если делать нечего — done."
+)
+_SUBMIT_WORDS = ("отправить", "submit", "откликнуться", "подать", "send", "apply")
+
+
+def _looks_like_submit(el: dict) -> bool:
+    label = (el.get("label") or "").lower()
+    return el.get("kind") == "button" and any(w in label for w in _SUBMIT_WORDS)
+
+
+class FormAgent:
+    def __init__(self, brain, answer, submit: bool, origin: str, cv_path=None,
+                 max_steps: int = MAX_STEPS) -> None:
+        self._brain = brain
+        self._answer = answer
+        self._submit = submit
+        self._origin = origin
+        self._cv_path = cv_path
+        self._max_steps = max_steps
+
+    async def run(self, snap, act) -> dict:
+        """Крутить цикл до отправки/тупика. snap() -> элементы, act(action, элементы)."""
+        filled = 0
+        submitted = False
+        misfires = 0
+        hint = ""
+        for step in range(1, self._max_steps + 1):
+            elements = trim(await snap())
+            if not elements:
+                return self._result("stuck", filled, "на странице нет полей и кнопок", step)
+            raw = self._brain.complete(system=SYSTEM_PROMPT, user=self._prompt(elements, hint))
+            action = parse_action(raw)
+            if action is None:
+                misfires += 1
+                if misfires > 1:
+                    return self._result("stuck", filled, "агент не смог выбрать действие", step)
+                hint = "Предыдущий ответ не был JSON. Верни ровно один JSON-объект."
+                continue
+            if action["action"] == "done":
+                status = "submitted" if submitted else ("filled" if filled else "stuck")
+                reason = "" if status != "stuck" else "агент закончил, ничего не заполнив"
+                return self._result(status, filled, reason, step)
+            target = next((e for e in elements if e["ref"] == action["ref"]), None)
+            if action["action"] == "click" and target is not None and _looks_like_submit(target):
+                if not self._submit:
+                    return self._result("filled", filled, "отправка отключена (dry-run)", step)
+                if submitted:
+                    hint = "Форма уже отправлена. Верни done."
+                    continue
+            refusal = validate(action, elements, self._origin, self._cv_path)
+            if refusal:
+                logger.warning("webform: действие отклонено — {}", refusal)
+                hint = f"Предыдущее действие отклонено: {refusal}. Выбери другое."
+                continue
+            await act(action, elements)
+            hint = ""
+            if action["action"] == "fill":
+                filled += 1
+            if action["action"] == "click" and target is not None and _looks_like_submit(target):
+                submitted = True
+        return self._result(
+            "submitted" if submitted else "stuck", filled,
+            f"исчерпан бюджет шагов ({self._max_steps})", self._max_steps,
+        )
+
+    def _prompt(self, elements: list[dict], hint: str) -> str:
+        parts = ["Элементы страницы:", render(elements)]
+        if hint:
+            parts.append(hint)
+        parts.append("Верни один JSON-объект с полями action и ref.")
+        return "\n".join(parts)
+
+    def _result(self, status: str, filled: int, reason: str, steps: int) -> dict:
+        logger.info("webform: {} (полей {}, шагов {}) {}", status, filled, steps, reason)
+        return {"status": status, "filled": filled, "reason": reason, "steps": steps}
