@@ -1,6 +1,6 @@
 import asyncio
 
-from autopilot.site.webform import fill_web_form, is_google_form
+from autopilot.site.webform import fill_web_form, is_google_form, is_hh_url
 from autopilot.site.webform.snapshot import COLLECT_JS
 
 
@@ -78,3 +78,130 @@ def test_fill_web_form_installs_no_guard_when_submit():
     assert not page.init_scripted
     assert not page.routed
     assert result["status"] == "stuck"
+
+
+# --- на hh агента не пускаем: контекст залогинен под пользователем ---
+
+def test_hh_urls_are_recognized():
+    assert is_hh_url("https://hh.ru/vacancy/123")
+    assert is_hh_url("https://spb.hh.ru/employer/45")
+    assert is_hh_url("HTTPS://HH.RU/chat/1")
+
+
+def test_lookalike_hosts_are_not_hh():
+    assert not is_hh_url("https://hh.ru.evil.com/phish")
+    assert not is_hh_url("https://nothh.ru/apply")
+    assert not is_hh_url("https://jobs.example.com/apply")
+    assert not is_hh_url("")
+
+
+def test_hh_link_is_refused_without_opening_a_page():
+    class NoPages:
+        async def new_page(self):
+            raise AssertionError("страницу открывать нельзя")
+
+    res = asyncio.run(
+        fill_web_form(NoPages(), "https://hh.ru/vacancy/123", lambda *a: "",
+                      submit=True, brain=object())
+    )
+    assert res["status"] == "stuck"
+    assert res["filled"] == 0
+    assert "hh" in res["reason"] and "вручную" in res["reason"]
+    assert res["url"] == "https://hh.ru/vacancy/123"
+    assert res["shot"] == ""
+
+
+# --- гейт логина/капчи ОБЪЯСНЯЕТ тупик, а не предупреждает его ---
+
+class FakeFrame:
+    def __init__(self, url):
+        self.url = url
+
+
+class FakeLocator:
+    async def fill(self, value):
+        pass
+
+    async def click(self):
+        pass
+
+
+class PageWithForm(FakeGuardedPage):
+    """Страница с рабочей формой, но со словом «Войдите» в шапке."""
+
+    def __init__(self, url, elements, frames=(), has_password=False):
+        super().__init__(url)
+        self.elements = elements
+        self.frames = list(frames)
+        self.has_password = has_password
+        self.touched = []
+
+    async def evaluate(self, script, *args):
+        if script == COLLECT_JS:
+            return self.elements
+        if "password" in script:
+            return self.has_password
+        return ""
+
+    def locator(self, selector):
+        self.touched.append(selector)
+        return FakeLocator()
+
+
+class OneShotBrain:
+    def __init__(self, replies):
+        self.replies = list(replies)
+
+    def complete(self, system, user):
+        return self.replies.pop(0) if self.replies else '{"action":"done","ref":-1}'
+
+
+def _els():
+    return [
+        {"ref": 0, "kind": "text", "label": "Войдите или укажите имя", "options": [],
+         "required": True, "value": "", "href": "", "foreign": False},
+        {"ref": 1, "kind": "button", "label": "Отправить", "options": [], "required": False,
+         "value": "", "href": "", "foreign": False},
+    ]
+
+
+def test_login_word_on_page_no_longer_blocks_a_fillable_form():
+    page = PageWithForm("https://jobs.example.com/apply", _els())
+    brain = OneShotBrain(['{"action":"fill","ref":0}', '{"action":"click","ref":1}',
+                          '{"action":"done","ref":-1}'])
+    res = asyncio.run(
+        fill_web_form(FakeContext(page), "https://jobs.example.com/apply",
+                      lambda *a: "Максим", submit=True, brain=brain)
+    )
+    assert res["status"] == "submitted"
+
+
+def test_captcha_iframe_explains_the_dead_end():
+    page = PageWithForm("https://jobs.example.com/apply", [],
+                        frames=[FakeFrame("https://www.google.com/recaptcha/api2/anchor")])
+    res = asyncio.run(
+        fill_web_form(FakeContext(page), "https://jobs.example.com/apply",
+                      lambda *a: "", submit=True, brain=OneShotBrain([]))
+    )
+    assert res["status"] == "stuck"
+    assert "капча" in res["reason"]
+
+
+def test_visible_password_field_explains_the_dead_end():
+    page = PageWithForm("https://jobs.example.com/apply", [], has_password=True)
+    res = asyncio.run(
+        fill_web_form(FakeContext(page), "https://jobs.example.com/apply",
+                      lambda *a: "", submit=True, brain=OneShotBrain([]))
+    )
+    assert res["status"] == "stuck"
+    assert "вход" in res["reason"].lower()
+
+
+def test_stuck_without_gate_keeps_agent_reason():
+    page = PageWithForm("https://jobs.example.com/apply", [])
+    res = asyncio.run(
+        fill_web_form(FakeContext(page), "https://jobs.example.com/apply",
+                      lambda *a: "", submit=True, brain=OneShotBrain([]))
+    )
+    assert res["status"] == "stuck"
+    assert "полей" in res["reason"]
