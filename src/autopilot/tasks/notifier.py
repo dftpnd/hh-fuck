@@ -66,28 +66,25 @@ class OutcomeNotifier:
         if not self._tx.enabled or not notifications_enabled(self._data_dir):
             return
         body = self._form_body("⚠️ Анкету нужно доделать вручную", entry, form_url, reason)
-        key = "notify:form_stuck:{}".format(entry.id)
-        try:
-            if self._store.message_seen(key):
-                return
+
+        async def send() -> int | None:
             if shot and Path(shot).exists():
-                message_id = await self._tx.send_photo(shot, body)
-            else:
-                message_id = await self._tx.send(body)
-            if message_id:
-                self._store.mark_message(key)
-                self._store.record_notify_target(message_id, self._profile, entry.id)
-                logger.info("🔔 Уведомление (form_stuck) отправлено: {}",
-                            entry.employer or entry.id)
-        except Exception:  # noqa: BLE001 — уведомление не должно ронять проход по чату
-            logger.exception("Ошибка отправки уведомления {}", key)
+                return await self._tx.send_photo(shot, body)
+            return await self._tx.send(body)
+
+        await self._deliver("form_stuck", entry, send)
 
     async def _emit_text(self, event: str, entry, body: str) -> None:
+        await self._deliver(event, entry, lambda: self._tx.send(body))
+
+    async def _deliver(self, event: str, entry, send) -> None:
+        """Общий сценарий доставки: дедуп по (чат, событие) → отправка → отметка →
+        лог. `send` — корутина-фабрика без аргументов, делающая сам вызов транспорта."""
         key = f"notify:{event}:{entry.id}"
         try:
             if self._store.message_seen(key):
                 return
-            message_id = await self._tx.send(body)
+            message_id = await send()
             if message_id:
                 self._store.mark_message(key)
                 self._store.record_notify_target(message_id, self._profile, entry.id)
@@ -110,18 +107,7 @@ class OutcomeNotifier:
 
     async def _emit(self, event: str, title: str, entry, last) -> None:
         """Отправить пинг с дедупом по (чат, событие). Метим только при успехе."""
-        key = f"notify:{event}:{entry.id}"
-        try:
-            if self._store.message_seen(key):
-                return
-            message_id = await self._tx.send(self._format(title, entry, last))
-            if message_id:
-                self._store.mark_message(key)
-                self._store.record_notify_target(message_id, self._profile, entry.id)
-                logger.info("🔔 Уведомление ({}) отправлено: {}", event, entry.employer or entry.id)
-        except Exception:  # noqa: BLE001 — уведомление не должно ронять проход по чату
-            logger.exception("Ошибка отправки уведомления {}", key)
-            return
+        await self._deliver(event, entry, lambda: self._tx.send(self._format(title, entry, last)))
 
     def _format(self, title: str, entry, last) -> str:
         lines = [
