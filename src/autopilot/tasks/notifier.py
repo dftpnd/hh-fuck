@@ -53,6 +53,61 @@ class OutcomeNotifier:
             return
         await self._emit("attention", "Нужен твой ответ", entry, last)
 
+    async def notify_form_submitted(self, entry, form_url: str, filled: int) -> None:
+        """Форма реально отправлена — короткий пинг пользователю."""
+        if not self._tx.enabled or not notifications_enabled(self._data_dir):
+            return
+        body = self._form_body("✅ Анкета отправлена", entry, form_url,
+                               f"Заполнено полей: {filled}")
+        await self._emit_text("form_ok", entry, body)
+
+    async def notify_form_stuck(self, entry, form_url: str, reason: str, shot: str) -> None:
+        """Агент упёрся в тупик — скриншот и причина, доделывать вручную."""
+        if not self._tx.enabled or not notifications_enabled(self._data_dir):
+            return
+        body = self._form_body("⚠️ Анкету нужно доделать вручную", entry, form_url, reason)
+        key = "notify:form_stuck:{}".format(entry.id)
+        try:
+            if self._store.message_seen(key):
+                return
+            if shot and Path(shot).exists():
+                message_id = await self._tx.send_photo(shot, body)
+            else:
+                message_id = await self._tx.send(body)
+            if message_id:
+                self._store.mark_message(key)
+                self._store.record_notify_target(message_id, self._profile, entry.id)
+                logger.info("🔔 Уведомление (form_stuck) отправлено: {}",
+                            entry.employer or entry.id)
+        except Exception:  # noqa: BLE001 — уведомление не должно ронять проход по чату
+            logger.exception("Ошибка отправки уведомления {}", key)
+
+    async def _emit_text(self, event: str, entry, body: str) -> None:
+        key = f"notify:{event}:{entry.id}"
+        try:
+            if self._store.message_seen(key):
+                return
+            message_id = await self._tx.send(body)
+            if message_id:
+                self._store.mark_message(key)
+                self._store.record_notify_target(message_id, self._profile, entry.id)
+                logger.info("🔔 Уведомление ({}) отправлено: {}", event,
+                            entry.employer or entry.id)
+        except Exception:  # noqa: BLE001 — уведомление не должно ронять проход по чату
+            logger.exception("Ошибка отправки уведомления {}", key)
+
+    def _form_body(self, title: str, entry, form_url: str, tail: str) -> str:
+        lines = [
+            f"🔔 [{self._profile}] {title}",
+            f"Работодатель: {entry.employer or '—'}",
+            f"Вакансия: {entry.title or '—'}",
+            f"Форма: {form_url}",
+        ]
+        if tail:
+            lines.append(tail)
+        lines.append(f"→ {_CHAT_URL.format(id=entry.id)}")
+        return "\n".join(lines)
+
     async def _emit(self, event: str, title: str, entry, last) -> None:
         """Отправить пинг с дедупом по (чат, событие). Метим только при успехе."""
         key = f"notify:{event}:{entry.id}"

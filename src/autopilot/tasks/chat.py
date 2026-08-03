@@ -67,6 +67,7 @@ class ChatResponder:
         pause_gate: PauseGate | None = None,
         notifier=None,
         profile: str = "fullstack",
+        shot_dir=None,
     ) -> None:
         self._adapter = adapter
         self._store = store
@@ -79,7 +80,8 @@ class ChatResponder:
             self._pause, profile,
         )
         self._forms = FormHandler(
-            adapter, brain, store, prompts, form_submit, cv_path, form_facts, profile
+            adapter, brain, store, prompts, form_submit, cv_path, form_facts, profile,
+            notifier=notifier, shot_dir=shot_dir,
         )
         self._cleaner = ChatCleaner(adapter)
 

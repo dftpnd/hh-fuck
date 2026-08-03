@@ -78,7 +78,7 @@ async def _build(
         adapter, brain, store, guard, bundle.prompts,
         form_submit=not settings.dry_run, cv_path=settings.cv_path,
         form_facts=bundle.form_facts, pause_gate=pause_gate, notifier=notifier,
-        profile=settings.profile_name,
+        profile=settings.profile_name, shot_dir=data_dir / "forms",
     )
     # Группы откликов профиля: явный allow-list из оверлея (bundle.groups), а без него —
     # собственные поиски профиля (site.listings_urls). Ранжирование не берёт из пула

@@ -49,6 +49,29 @@ class TelegramNotifier:
             logger.exception("Не удалось отправить Telegram-уведомление")
             return None
 
+    async def send_photo(self, path, caption: str) -> int | None:
+        """Отправить картинку с подписью. Возвращает message_id при успехе. Не бросает."""
+        if not self.enabled:
+            return None
+        url = f"https://api.telegram.org/bot{self._token}/sendPhoto"
+        try:
+            with open(path, "rb") as fh:
+                files = {"photo": (Path(path).name, fh, "image/png")}
+                data = {"chat_id": self._chat_id, "caption": caption[:1000]}
+                async with httpx.AsyncClient(timeout=_TIMEOUT_S * 3) as client:
+                    resp = await client.post(url, data=data, files=files)
+            if resp.status_code == 200:
+                body = resp.json()
+                if body.get("ok"):
+                    return int(body["result"]["message_id"])
+                logger.warning("Telegram sendPhoto ok=false: {}", resp.text[:200])
+                return None
+            logger.warning("Telegram sendPhoto {}: {}", resp.status_code, resp.text[:200])
+            return None
+        except Exception:  # noqa: BLE001 — уведомление не должно ронять проход
+            logger.exception("Не удалось отправить скриншот в Telegram")
+            return None
+
     async def get_updates(self, offset: int, timeout: int = 0) -> list:
         if not self.enabled:
             return []
