@@ -14,21 +14,24 @@ class FakeBrain:
 
 
 class FakePage:
-    """Снимок и журнал действий. Кнопка «Отправить» исчезает после клика."""
+    """Снимок и журнал действий. Кнопка «Отправить» исчезает после клика,
+    если vanishing=True; иначе страница остаётся прежней (так проверяется
+    само правило «жмём отправку один раз», а не отсутствие кнопки)."""
 
-    def __init__(self):
+    def __init__(self, vanishing=True):
         self.done_clicked = False
+        self.vanishing = vanishing
         self.acted = []
 
     async def snap(self):
-        if self.done_clicked:
+        if self.done_clicked and self.vanishing:
             return [{"ref": 0, "kind": "text", "label": "Спасибо, заявка принята",
-                     "options": [], "required": False, "value": "", "origin": "https://ok.test"}]
+                     "options": [], "required": False, "value": "", "href": "", "foreign": False}]
         return [
             {"ref": 0, "kind": "text", "label": "Имя", "options": [], "required": True,
-             "value": "", "origin": "https://ok.test"},
+             "value": "", "href": "", "foreign": False},
             {"ref": 1, "kind": "button", "label": "Отправить", "options": [], "required": False,
-             "value": "", "origin": "https://ok.test"},
+             "value": "", "href": "", "foreign": False},
         ]
 
     async def act(self, action, elements):
@@ -38,7 +41,7 @@ class FakePage:
 
 
 def _agent(brain, submit=True, **kw):
-    return FormAgent(brain, submit=submit, origin="https://ok.test", **kw)
+    return FormAgent(brain, submit=submit, **kw)
 
 
 def test_fills_then_submits():
@@ -104,11 +107,15 @@ def test_rejected_action_is_not_executed():
 
 
 def test_submit_clicked_only_once():
-    page = FakePage()
+    """Кнопка отправки НЕ исчезает после клика — второй клик должен отбить само
+    правило единственной отправки, а не отсутствие ref на странице."""
+    page = FakePage(vanishing=False)
     brain = FakeBrain(['{"action":"click","ref":1}', '{"action":"click","ref":1}',
                        '{"action":"done","ref":-1}'])
-    asyncio.run(_agent(brain).run(page.snap, page.act))
+    res = asyncio.run(_agent(brain).run(page.snap, page.act))
     assert page.acted.count(("click", 1)) == 1
+    assert res["status"] == "submitted"
+    assert "уже отправлена" in brain.asked[-1].lower()
 
 
 def test_empty_page_is_stuck():
@@ -123,3 +130,47 @@ def test_empty_page_is_stuck():
     res = asyncio.run(_agent(brain).run(snap, act))
     assert res["status"] == "stuck"
     assert "полей" in res["reason"].lower() or "элемент" in res["reason"].lower()
+
+
+# --- сбой страницы не должен стирать факт отправки ---
+
+class CrashingPage(FakePage):
+    """Страница, которая после клика по отправке уезжает на «спасибо»: следующий
+    снимок падает с «Execution context was destroyed» — как настоящий Playwright."""
+
+    async def snap(self):
+        if self.done_clicked:
+            raise RuntimeError("Execution context was destroyed")
+        return await FakePage.snap(self)
+
+
+def test_crash_after_submit_reports_submitted_not_error():
+    page = CrashingPage()
+    brain = FakeBrain(['{"action":"fill","ref":0}', '{"action":"click","ref":1}'])
+    res = asyncio.run(_agent(brain).run(page.snap, page.act))
+    assert res["status"] == "submitted"
+    assert res["filled"] == 1
+
+
+def test_crash_before_submit_is_stuck_with_reason():
+    page = FakePage()
+
+    async def snap():
+        raise RuntimeError("Execution context was destroyed")
+
+    brain = FakeBrain([])
+    res = asyncio.run(_agent(brain).run(snap, page.act))
+    assert res["status"] == "stuck"
+    assert "Execution context was destroyed" in res["reason"]
+
+
+def test_act_failure_does_not_propagate():
+    page = FakePage()
+
+    async def act(action, elements):
+        raise RuntimeError("Timeout 30000ms exceeded")
+
+    brain = FakeBrain(['{"action":"fill","ref":0}'])
+    res = asyncio.run(_agent(brain).run(page.snap, act))
+    assert res["status"] == "stuck"
+    assert "Timeout" in res["reason"]

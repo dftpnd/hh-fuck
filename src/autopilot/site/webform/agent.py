@@ -32,22 +32,30 @@ def _looks_like_submit(el: dict) -> bool:
 
 
 class FormAgent:
-    def __init__(self, brain, submit: bool, origin: str, cv_path=None,
+    def __init__(self, brain, submit: bool, cv_path=None,
                  max_steps: int = MAX_STEPS) -> None:
         self._brain = brain
         self._submit = submit
-        self._origin = origin
         self._cv_path = cv_path
         self._max_steps = max_steps
 
     async def run(self, snap, act) -> dict:
-        """Крутить цикл до отправки/тупика. snap() -> элементы, act(action, элементы)."""
+        """Крутить цикл до отправки/тупика. snap() -> элементы, act(action, элементы).
+
+        Сбой snap/act не выпускается наружу: после клика по отправке страница уходит
+        на «спасибо», и следующий снимок падает с «Execution context was destroyed».
+        Если бы это исключение всплыло, факт отправки потерялся бы, чат ушёл бы в
+        retry — и работодатель получил бы вторую анкету. Поэтому возвращаем НАКОПЛЕННОЕ
+        состояние: было нажатие отправки → submitted, иначе → stuck с текстом сбоя."""
         filled = 0
         submitted = False
         misfires = 0
         hint = ""
         for step in range(1, self._max_steps + 1):
-            elements = trim(await snap())
+            try:
+                elements = trim(await snap())
+            except Exception as exc:  # noqa: BLE001 — см. докстринг: состояние важнее исключения
+                return self._after_failure(submitted, filled, exc, step)
             if not elements:
                 return self._result("stuck", filled, "на странице нет полей и кнопок", step)
             raw = self._brain.complete(system=SYSTEM_PROMPT, user=self._prompt(elements, hint))
@@ -70,12 +78,17 @@ class FormAgent:
                 if submitted:
                     hint = "Форма уже отправлена. Верни done."
                     continue
-            refusal = validate(action, elements, self._origin, self._cv_path)
+            refusal = validate(action, elements, self._cv_path)
             if refusal:
                 logger.warning("webform: действие отклонено — {}", refusal)
                 hint = f"Предыдущее действие отклонено: {refusal}. Выбери другое."
                 continue
-            await act(action, elements)
+            try:
+                await act(action, elements)
+            except Exception as exc:  # noqa: BLE001 — см. докстринг run
+                # Именно `submitted` (без текущего клика): упавший клик мог и не
+                # дойти до отправки, а stuck тоже помечает чат — повтора не будет.
+                return self._after_failure(submitted, filled, exc, step)
             hint = ""
             if action["action"] == "fill":
                 filled += 1
@@ -92,6 +105,15 @@ class FormAgent:
             parts.append(hint)
         parts.append("Верни один JSON-объект с полями action и ref.")
         return "\n".join(parts)
+
+    def _after_failure(self, submitted: bool, filled: int, exc: Exception, step: int) -> dict:
+        """Сбой страницы на шаге: отдать накопленное состояние, а не исключение."""
+        detail = f"{type(exc).__name__}: {exc}".strip()[:200]
+        logger.warning("webform: сбой страницы на шаге {} — {}", step, detail)
+        if submitted:
+            reason = f"страница оборвалась после отправки: {detail}"
+            return self._result("submitted", filled, reason, step)
+        return self._result("stuck", filled, f"сбой страницы: {detail}", step)
 
     def _result(self, status: str, filled: int, reason: str, steps: int) -> dict:
         logger.info("webform: {} (полей {}, шагов {}) {}", status, filled, steps, reason)
