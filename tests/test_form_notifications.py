@@ -16,8 +16,9 @@ class Entry:
 
 
 class FakeTransport:
-    def __init__(self, enabled=True):
+    def __init__(self, enabled=True, photo_ok=True):
         self.enabled = enabled
+        self.photo_ok = photo_ok
         self.sent = []
         self.photos = []
 
@@ -27,7 +28,7 @@ class FakeTransport:
 
     async def send_photo(self, path, caption):
         self.photos.append((str(path), caption))
-        return len(self.photos)
+        return len(self.photos) if self.photo_ok else None
 
 
 def _notifier(tmp_path, tr):
@@ -97,3 +98,32 @@ def test_disabled_transport_sends_nothing(tmp_path):
     finally:
         store.close()
     assert tr.sent == [] and tr.photos == []
+
+
+def test_unsendable_shot_falls_back_to_text(tmp_path):
+    """sendPhoto режет всё тяжелее 10 МБ; молча потерять «доделай руками» нельзя —
+    чат уже помечен обработанным, второй попытки не будет."""
+    shot = tmp_path / "s.png"
+    shot.write_bytes(b"png")
+    tr = FakeTransport(photo_ok=False)
+    n, store = _notifier(tmp_path, tr)
+    try:
+        asyncio.run(n.notify_form_stuck(Entry(), "https://x.test/f", "лимит шагов", str(shot)))
+    finally:
+        store.close()
+    assert len(tr.photos) == 1
+    assert len(tr.sent) == 1
+    assert "лимит шагов" in tr.sent[0]
+
+
+def test_text_fallback_still_marks_and_dedups(tmp_path):
+    shot = tmp_path / "s.png"
+    shot.write_bytes(b"png")
+    tr = FakeTransport(photo_ok=False)
+    n, store = _notifier(tmp_path, tr)
+    try:
+        asyncio.run(n.notify_form_stuck(Entry(), "https://x.test/f", "лимит шагов", str(shot)))
+        asyncio.run(n.notify_form_stuck(Entry(), "https://x.test/f", "лимит шагов", str(shot)))
+    finally:
+        store.close()
+    assert len(tr.sent) == 1

@@ -69,7 +69,13 @@ class OutcomeNotifier:
 
         async def send() -> int | None:
             if shot and Path(shot).exists():
-                return await self._tx.send_photo(shot, body)
+                message_id = await self._tx.send_photo(shot, body)
+                if message_id:
+                    return message_id
+                # Скриншот длинной карьерной страницы легко перевалит за лимит
+                # Telegram в 10 МБ. Молча потерять «доделай руками» нельзя: чат уже
+                # помечен обработанным и второй попытки не будет — шлём текстом.
+                logger.warning("Скриншот {} не ушёл в Telegram — отправляю текстом", shot)
             return await self._tx.send(body)
 
         await self._deliver("form_stuck", entry, send)

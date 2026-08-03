@@ -7,6 +7,9 @@ adapter.fill_form); здесь — оркестрация: дедуп (одна 
 """
 from __future__ import annotations
 
+import hashlib
+from urllib.parse import urlparse
+
 from loguru import logger
 
 from ..config import Prompts
@@ -66,6 +69,29 @@ class FieldAnswerer:
         return val
 
 
+def normalize_form_url(url: str) -> str:
+    """Канонический вид ссылки для дедупа: без схемы-регистра, «www.», якоря и хвостового «/»."""
+    parsed = urlparse((url or "").strip())
+    host = (parsed.hostname or "").lower()
+    if host.startswith("www."):
+        host = host[4:]
+    if parsed.port:
+        host = f"{host}:{parsed.port}"
+    path = (parsed.path or "").rstrip("/")
+    tail = f"?{parsed.query}" if parsed.query else ""
+    return f"{host}{path}{tail}" if host else (url or "").strip()
+
+
+def form_key(chat_id: str, form_url: str) -> str:
+    """Ключ дедупа «форма обработана»: чат + САМА ССЫЛКА.
+
+    Ключ только по чату отдавал единственный слот первому же сообщению со словом
+    «заполните» и любым URL (хоть ссылкой на блог) — настоящая анкета, присланная
+    следом, уже не обрабатывалась никогда."""
+    digest = hashlib.sha1(normalize_form_url(form_url).encode("utf-8")).hexdigest()[:10]
+    return f"form:{chat_id}:{digest}"
+
+
 class FormHandler:
     def __init__(
         self, adapter: SiteAdapter, brain: QwenBrain, store: Store, prompts: Prompts,
@@ -84,15 +110,15 @@ class FormHandler:
         self._answerer = FieldAnswerer(brain, prompts, facts)
 
     async def handle(self, chat_id: str, form_url: str, entry=None) -> str:
-        """Заполнить (и, если разрешено, отправить) форму. Один раз на чат. Возвращает
-        наш статус чата: form_done | form_manual | retry."""
-        key = f"form:{chat_id}"
+        """Заполнить (и, если разрешено, отправить) форму. Одна ССЫЛКА — один раз.
+        Возвращает наш статус чата: form_done | form_manual | retry."""
+        key = form_key(chat_id, form_url)
         if self._store.message_seen(key):
             return "form_done"  # эту форму в этом чате уже обрабатывали
         logger.info("📝 Чат {}: нашёл форму {} — заполняю", chat_id, form_url)
         res = await self._adapter.fill_form(
             form_url, self._answer, self._form_submit, self._cv_path,
-            brain=self._brain, shot_dir=self._shot_dir,
+            brain=self._brain, shot_dir=self._shot_dir, tag=chat_id,
         ) or {}
         status = res.get("status")
         filled = res.get("filled", 0)

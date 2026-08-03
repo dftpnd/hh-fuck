@@ -281,13 +281,13 @@ class HhChatOps:
         return True
 
     async def fill_form(self, url, answer, submit: bool, cv_path=None, brain=None,
-                        shot_dir=None) -> dict:
+                        shot_dir=None, tag: str = "form") -> dict:
         """Открыть форму в новой вкладке того же контекста и заполнить её."""
         if is_google_form(url):
             return await fill_google_form(self._main.context, url, answer, submit, cv_path)
         return await fill_web_form(
             self._main.context, url, answer, submit, cv_path, brain=brain,
-            shot_dir=shot_dir,
+            shot_dir=shot_dir, tag=tag,
         )
 
     async def leave_chat(self) -> None:

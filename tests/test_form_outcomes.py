@@ -2,7 +2,7 @@ import asyncio
 from dataclasses import dataclass
 
 from autopilot.store import Store
-from autopilot.tasks.chat_forms import FormHandler
+from autopilot.tasks.chat_forms import FormHandler, form_key
 
 
 @dataclass
@@ -20,8 +20,11 @@ class FakeAdapter:
         self.result = result
         self.sent = []
         self.can_send = True
+        self.calls = []
 
-    async def fill_form(self, url, answer, submit, cv_path=None, brain=None, shot_dir=None):
+    async def fill_form(self, url, answer, submit, cv_path=None, brain=None, shot_dir=None,
+                        tag="form"):
+        self.calls.append({"url": url, "tag": tag})
         return self.result
 
     async def can_send_text(self):
@@ -65,7 +68,7 @@ def _run(tmp_path, result, submit=True):
     handler, store = _handler(tmp_path, adapter, notifier, submit)
     try:
         status = asyncio.run(handler.handle("777", "https://x.test/f", Entry()))
-        seen = store.message_seen("form:777")
+        seen = store.message_seen(form_key("777", "https://x.test/f"))
     finally:
         store.close()
     return status, seen, adapter, notifier
@@ -119,3 +122,49 @@ def test_second_call_is_deduped(tmp_path):
         store.close()
     assert len(notifier.ok) == 1
     assert len(adapter.sent) == 1
+
+
+def test_screenshot_tag_is_the_chat_id(tmp_path):
+    _, _, adapter, _ = _run(
+        tmp_path, {"status": "submitted", "filled": 1, "reason": "", "shot": ""})
+    assert adapter.calls[0]["tag"] == "777"
+
+
+def test_another_link_in_same_chat_is_still_handled(tmp_path):
+    """Ключ дедупа — чат ПЛЮС ссылка: первая попавшаяся ссылка со словом «заполните»
+    не должна съедать единственный слот чата."""
+    adapter = FakeAdapter({"status": "submitted", "filled": 1, "reason": "", "shot": ""})
+    notifier = FakeNotifier()
+    handler, store = _handler(tmp_path, adapter, notifier)
+    try:
+        asyncio.run(handler.handle("777", "https://blog.test/post", Entry()))
+        asyncio.run(handler.handle("777", "https://x.test/anketa", Entry()))
+    finally:
+        store.close()
+    assert [c["url"] for c in adapter.calls] == [
+        "https://blog.test/post", "https://x.test/anketa"]
+
+
+def test_same_link_in_same_chat_is_handled_once(tmp_path):
+    adapter = FakeAdapter({"status": "submitted", "filled": 1, "reason": "", "shot": ""})
+    notifier = FakeNotifier()
+    handler, store = _handler(tmp_path, adapter, notifier)
+    try:
+        asyncio.run(handler.handle("777", "https://x.test/anketa", Entry()))
+        status = asyncio.run(handler.handle("777", "https://x.test/anketa/", Entry()))
+    finally:
+        store.close()
+    assert len(adapter.calls) == 1
+    assert status == "form_done"
+
+
+def test_same_link_in_another_chat_is_handled(tmp_path):
+    adapter = FakeAdapter({"status": "submitted", "filled": 1, "reason": "", "shot": ""})
+    notifier = FakeNotifier()
+    handler, store = _handler(tmp_path, adapter, notifier)
+    try:
+        asyncio.run(handler.handle("777", "https://x.test/anketa", Entry()))
+        asyncio.run(handler.handle("778", "https://x.test/anketa", Entry()))
+    finally:
+        store.close()
+    assert len(adapter.calls) == 2

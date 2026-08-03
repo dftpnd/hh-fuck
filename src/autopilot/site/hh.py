@@ -71,9 +71,9 @@ class HhAdapter:
         return await self._chat.leave_stale_chats(max_age_days)
 
     async def fill_form(self, url, answer, submit: bool, cv_path=None, brain=None,
-                        shot_dir=None) -> dict:
+                        shot_dir=None, tag: str = "form") -> dict:
         return await self._chat.fill_form(
-            url, answer, submit, cv_path, brain=brain, shot_dir=shot_dir
+            url, answer, submit, cv_path, brain=brain, shot_dir=shot_dir, tag=tag
         )
 
     # --- вакансии (делегирование в HhListingsOps) ---

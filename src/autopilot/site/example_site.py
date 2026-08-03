@@ -79,7 +79,7 @@ class ExampleSiteAdapter:
         return {"left": 0, "failed": 0}
 
     async def fill_form(self, url, answer, submit: bool, cv_path=None, brain=None,
-                        shot_dir=None) -> dict:  # noqa: D401
+                        shot_dir=None, tag: str = "form") -> dict:  # noqa: D401
         return {"status": "error", "filled": 0}
 
     # --- объявления ---
