@@ -76,9 +76,12 @@ async def fill_web_form(context, url, answer, submit: bool, cv_path=None,
                         brain=None, shot_dir=None) -> dict
 ```
 
-Возвращает `dict` со `status` из того же словаря значений, что у `gform`
-(`submitted` | `filled` | `needs_file` | `submit_unconfirmed` | ...), плюс новые поля
-`reason` и `shot` (путь к скриншоту) для тупиков.
+Возвращает `dict` со `status` из набора `submitted` | `filled` | `stuck` | `error`, плюс
+`filled` (число полей), `reason` (текстовая причина тупика) и `shot` (путь к скриншоту).
+Конкретика тупика (логин, капча, файл без `cv_path`, лимит шагов, пустая страница) живёт
+в `reason`, а не в отдельных статусах: вызывающий код всё равно сводит их в одну ветку
+`form_manual`. Статусы `gform` (`needs_file`, `submit_unconfirmed`, `login_required`,
+`no_fields`) остаются как есть — их отдаёт старый путь, и `FormHandler` разбирает оба набора.
 
 #### 2.1 Снимок страницы (`snapshot.py`)
 

@@ -28,6 +28,7 @@ class FormHandler:
     def __init__(
         self, adapter: SiteAdapter, brain: QwenBrain, store: Store, prompts: Prompts,
         form_submit: bool, cv_path=None, facts: str = "", profile: str = "fullstack",
+        notifier=None, shot_dir=None,
     ) -> None:
         self._adapter = adapter
         self._brain = brain
@@ -37,8 +38,10 @@ class FormHandler:
         self._cv_path = cv_path
         self._facts = facts or _DEFAULT_FACTS  # личные факты — из конфига form_facts
         self._profile = profile
+        self._notify = notifier
+        self._shot_dir = shot_dir
 
-    async def handle(self, chat_id: str, form_url: str) -> str:
+    async def handle(self, chat_id: str, form_url: str, entry=None) -> str:
         """Заполнить (и, если разрешено, отправить) форму. Один раз на чат. Возвращает
         наш статус чата: form_done | form_manual | retry."""
         key = f"form:{chat_id}"
@@ -46,24 +49,27 @@ class FormHandler:
             return "form_done"  # эту форму в этом чате уже обрабатывали
         logger.info("📝 Чат {}: нашёл форму {} — заполняю", chat_id, form_url)
         res = await self._adapter.fill_form(
-            form_url, self._answer, self._form_submit, self._cv_path
-        )
-        status = (res or {}).get("status")
+            form_url, self._answer, self._form_submit, self._cv_path,
+            brain=self._brain, shot_dir=self._shot_dir,
+        ) or {}
+        status = res.get("status")
+        filled = res.get("filled", 0)
         if status in ("submitted", "filled"):
             self._store.mark_message(key)
-            logger.info(
-                "📝 Форма в чате {}: {} (полей {})", chat_id, status, (res or {}).get("filled", 0)
-            )
-            if status == "submitted":  # реально отправлена — отписываемся в чат
+            logger.info("📝 Форма в чате {}: {} (полей {})", chat_id, status, filled)
+            if status == "submitted":  # реально отправлена — отписываемся в чат и в TG
                 self._store.log_event(self._profile, "form_filled")
                 await self._notify_filled(chat_id)
+                await self._ping_submitted(entry, form_url, filled)
             return "form_done"
-        if status in ("needs_file", "submit_unconfirmed"):
+        if status in ("stuck", "needs_file", "submit_unconfirmed"):
             self._store.mark_message(key)  # заполнили, но доделать вручную
+            reason = res.get("reason") or status
             logger.warning(
-                "⚠️ Форма в чате {}: заполнил ({}), но нужно доделать/отправить самому: {}",
-                chat_id, status, form_url,
+                "⚠️ Форма в чате {}: заполнил, но нужно доделать самому ({}): {}",
+                chat_id, reason, form_url,
             )
+            await self._ping_stuck(entry, form_url, reason, res.get("shot", ""))
             return "form_manual"
         if status == "login_required":
             logger.warning(
@@ -73,6 +79,22 @@ class FormHandler:
         else:
             logger.warning("Форма {} в чате {}: {}", form_url, chat_id, status)
         return "retry"  # временный сбой — переоткроем в следующий проход
+
+    async def _ping_submitted(self, entry, form_url: str, filled: int) -> None:
+        if self._notify is None or entry is None:
+            return
+        try:
+            await self._notify.notify_form_submitted(entry, form_url, filled)
+        except Exception:  # noqa: BLE001 — уведомление не критично, статус уже решён
+            logger.exception("Не удалось отправить TG-пинг об отправленной форме {}", form_url)
+
+    async def _ping_stuck(self, entry, form_url: str, reason: str, shot: str) -> None:
+        if self._notify is None or entry is None:
+            return
+        try:
+            await self._notify.notify_form_stuck(entry, form_url, reason, shot)
+        except Exception:  # noqa: BLE001 — уведомление не критично, статус уже решён
+            logger.exception("Не удалось отправить TG-пинг о застрявшей форме {}", form_url)
 
     async def _notify_filled(self, chat_id: str) -> None:
         """После реальной отправки формы — короткое сообщение работодателю в чат.
