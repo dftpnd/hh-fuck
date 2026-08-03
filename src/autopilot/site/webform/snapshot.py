@@ -27,12 +27,13 @@ COLLECT_JS = r"""()=>{
     const tag=el.tagName.toLowerCase();
     if(tag==='select') return 'select';
     if(tag==='textarea') return 'text';
-    if(tag==='button' || el.getAttribute('role')==='button' || el.type==='submit') return 'button';
-    if(tag==='a') return 'button';
+    const role=el.getAttribute('role');
     const t=(el.type||'text').toLowerCase();
+    if(tag==='button' || role==='button' || t==='submit' || t==='button' || t==='reset') return 'button';
+    if(tag==='a') return 'button';
     if(t==='file') return 'file';
-    if(t==='checkbox') return 'checkbox';
-    if(t==='radio') return 'choice';
+    if(t==='checkbox' || role==='checkbox') return 'checkbox';
+    if(t==='radio' || role==='radio') return 'choice';
     return 'text';
   };
   const sel="input,textarea,select,button,a,[role=button],[role=checkbox],[role=radio]";
