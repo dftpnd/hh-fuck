@@ -57,3 +57,26 @@ def test_validate_allows_upload_with_cv():
 
 def test_validate_allows_done_without_ref():
     assert validate({"action": "done", "ref": -1, "value": ""}, _els(), "https://ok.test") == ""
+
+
+def test_validate_rejects_foreign_origin_lookalike_subdomain():
+    els = [
+        {"ref": 0, "kind": "button", "label": "Тест", "options": [], "required": False,
+         "value": "", "origin": "https://ok.test.evil.com/phish"},
+    ]
+    reason = validate({"action": "click", "ref": 0, "value": ""}, els, "https://ok.test")
+    assert reason != ""
+    assert "origin" in reason.lower() or "домен" in reason.lower()
+
+
+def test_validate_rejects_fill_on_button():
+    reason = validate({"action": "fill", "ref": 1, "value": ""}, _els(), "https://ok.test")
+    assert reason != ""
+    assert "fill" in reason.lower() or "text" in reason.lower()
+
+
+def test_validate_rejects_upload_on_text():
+    reason = validate({"action": "upload", "ref": 0, "value": ""}, _els(), "https://ok.test",
+                      cv_path="/tmp/cv.pdf")
+    assert reason != ""
+    assert "upload" in reason.lower() or "file" in reason.lower()

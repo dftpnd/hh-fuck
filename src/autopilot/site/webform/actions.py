@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import json
 import re
+from urllib.parse import urlparse
 
 from loguru import logger
 
@@ -44,18 +45,32 @@ def _by_ref(elements: list[dict], ref: int) -> dict | None:
 
 def validate(action: dict, elements: list[dict], origin: str, cv_path=None) -> str:
     """Пустая строка — действие исполнимо; иначе причина отказа (в лог и в промпт)."""
-    kind = action["action"]
-    if kind == "done":
+    action_type = action["action"]
+    if action_type == "done":
         return ""
     el = _by_ref(elements, action["ref"])
     if el is None:
         return f"элемента ref={action['ref']} нет на странице"
-    if kind == "upload" and not cv_path:
+    el_kind = el.get("kind", "")
+    if action_type == "fill" and el_kind != "text":
+        return f"fill требует text, а элемент имеет kind={el_kind}"
+    if action_type == "choose" and el_kind not in ("choice", "select"):
+        return f"choose требует choice или select, а элемент имеет kind={el_kind}"
+    if action_type == "check" and el_kind != "checkbox":
+        return f"check требует checkbox, а элемент имеет kind={el_kind}"
+    if action_type == "upload" and el_kind != "file":
+        return f"upload требует file, а элемент имеет kind={el_kind}"
+    if action_type == "click" and el_kind != "button":
+        return f"click требует button, а элемент имеет kind={el_kind}"
+    if action_type == "upload" and not cv_path:
         return "нет файла для загрузки (cv_path не задан)"
-    if kind == "click":
+    if action_type == "click":
         target = el.get("origin") or origin
-        if target.startswith("http") and not target.startswith(origin):
-            return f"клик уводит на чужой origin: {target}"
+        if target.startswith("http"):
+            target_netloc = urlparse(target).netloc
+            origin_netloc = urlparse(origin).netloc
+            if target_netloc != origin_netloc:
+                return f"клик уводит на чужой origin: {target}"
     return ""
 
 
@@ -64,9 +79,7 @@ async def apply(page, action: dict, elements: list[dict], answer, cv_path=None) 
     el = _by_ref(elements, action["ref"])
     if el is None:
         return
-    handle = page.locator(
-        "input,textarea,select,button,a,[role=button],[role=checkbox],[role=radio]"
-    ).nth(action["ref"])
+    handle = page.locator(f'[data-af-ref="{action["ref"]}"]')
     kind = action["action"]
     if kind == "fill":
         value = answer(el["label"], el.get("options") or [], "text")

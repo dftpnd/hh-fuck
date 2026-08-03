@@ -44,6 +44,7 @@ COLLECT_JS = r"""()=>{
     const kind=kindOf(el);
     let options=[];
     if(kind==='select') options=[...el.options].map(o=>(o.text||'').trim()).filter(Boolean);
+    el.setAttribute('data-af-ref', String(out.length));
     out.push({ref: out.length, kind: kind, label: label(el), options: options,
               required: !!el.required || el.getAttribute('aria-required')==='true',
               value: (el.value||'').toString().slice(0,80),
