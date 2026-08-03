@@ -199,9 +199,9 @@ class ChatResponder:
             return await self._leave(chat_id, entry, "статус ячейки")
 
         # Форма-анкета — приоритетно (могут прислать даже в «Собеседовании»/от человека).
-        form_url = chat_rules.find_form_url(messages)
+        form_url = chat_rules.find_form_link_in(messages)
         if form_url:
-            return await self._forms.handle(chat_id, form_url)
+            return await self._forms.handle(chat_id, form_url, entry)
 
         last = messages[-1]
         if last.author == "me":

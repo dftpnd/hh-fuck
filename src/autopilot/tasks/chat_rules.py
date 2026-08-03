@@ -170,3 +170,15 @@ def find_form_link(text: str) -> str | None:
         if url:
             return url.group(0).rstrip(_URL_TRAIL)
     return None
+
+
+def find_form_link_in(messages) -> str | None:
+    """Ссылка на анкету в треде: идём с конца, свои сообщения пропускаем.
+    Шире, чем find_form_url: ловит не только Google-формы."""
+    for m in reversed(list(messages or [])):
+        if getattr(m, "author", "") == "me":
+            continue
+        link = find_form_link(getattr(m, "text", "") or "")
+        if link:
+            return link
+    return None
