@@ -78,7 +78,8 @@ class ExampleSiteAdapter:
     async def leave_stale_chats(self, max_age_days: int) -> dict:  # noqa: D401 — не поддержано
         return {"left": 0, "failed": 0}
 
-    async def fill_form(self, url, answer, submit: bool, cv_path=None) -> dict:  # noqa: D401
+    async def fill_form(self, url, answer, submit: bool, cv_path=None, brain=None,
+                        shot_dir=None) -> dict:  # noqa: D401
         return {"status": "error", "filled": 0}
 
     # --- объявления ---

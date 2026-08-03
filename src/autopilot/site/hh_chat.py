@@ -16,6 +16,7 @@ from ..config import SiteConfig
 from .base import ChatEntry, ChatMessage, ResponseNeedsQuestions
 from .gform import fill_google_form
 from .hh_selectors import Sel, age_days
+from .webform import fill_web_form, is_google_form
 
 # Чтение сообщений открытого диалога (вызывается дважды — «осадка», см. read_chat).
 # Свежесть НЕ определяем: она проверяется на уровне списка (within_2days по времени ячейки).
@@ -279,9 +280,15 @@ class HhChatOps:
         logger.info("hh: нажал кнопку «{}»", text)
         return True
 
-    async def fill_form(self, url, answer, submit: bool, cv_path=None) -> dict:
-        """Открыть Google-форму в новой вкладке (того же контекста) и заполнить её."""
-        return await fill_google_form(self._main.context, url, answer, submit, cv_path)
+    async def fill_form(self, url, answer, submit: bool, cv_path=None, brain=None,
+                        shot_dir=None) -> dict:
+        """Открыть форму в новой вкладке того же контекста и заполнить её."""
+        if is_google_form(url):
+            return await fill_google_form(self._main.context, url, answer, submit, cv_path)
+        return await fill_web_form(
+            self._main.context, url, answer, submit, cv_path, brain=brain,
+            shot_dir=shot_dir,
+        )
 
     async def leave_chat(self) -> None:
         """Выйти из СЕЙЧАС открытого диалога (меню «три точки» → «Покинуть чат»)."""

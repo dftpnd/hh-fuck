@@ -122,9 +122,12 @@ class SiteAdapter(Protocol):
     # Пройти список сверху вниз и выйти из всех отказов + чатов старше max_age_days,
     # кликая по видимым ячейкам (без прыжков наверх). Возвращает {'left','failed'}.
     async def leave_stale_chats(self, max_age_days: int) -> dict: ...
-    # Открыть Google-форму по ссылке и заполнить её через answer(q, options, kind),
-    # (если задан) загрузить cv_path в поле файла, затем (если submit) отправить.
-    async def fill_form(self, url, answer, submit: bool, cv_path=None) -> dict: ...
+    # Заполнить форму по ссылке: Google-форма — детерминированным парсером, любая
+    # другая — LLM-агентом (brain). answer(q, options, kind) даёт значение поля,
+    # cv_path грузится в поля файла, submit=False — заполнить, но не отправлять,
+    # shot_dir — куда класть скриншот тупика.
+    async def fill_form(self, url, answer, submit: bool, cv_path=None, brain=None,
+                        shot_dir=None) -> dict: ...
 
     # --- объявления ---
     async def open_listings(self) -> None: ...
