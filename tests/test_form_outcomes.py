@@ -2,7 +2,7 @@ import asyncio
 from dataclasses import dataclass
 
 from autopilot.store import Store
-from autopilot.tasks.chat_forms import FormHandler, form_key
+from autopilot.tasks.chat_forms import FormHandler, form_key, legacy_form_key
 
 
 @dataclass
@@ -168,3 +168,47 @@ def test_same_link_in_another_chat_is_handled(tmp_path):
     finally:
         store.close()
     assert len(adapter.calls) == 2
+
+
+def test_legacy_chat_key_still_counts_as_handled(tmp_path):
+    """В боевой БД лежат метки старого формата form:<chat_id> — по ним анкета уже
+    уходила работодателю. Не прочитать их = отправить вторую."""
+    adapter = FakeAdapter({"status": "submitted", "filled": 1, "reason": "", "shot": ""})
+    notifier = FakeNotifier()
+    handler, store = _handler(tmp_path, adapter, notifier)
+    try:
+        store.mark_message(legacy_form_key("777"))
+        status = asyncio.run(handler.handle("777", "https://x.test/f", Entry()))
+    finally:
+        store.close()
+    assert status == "form_done"
+    assert adapter.calls == []
+    assert adapter.sent == []
+    assert notifier.ok == [] and notifier.stuck == []
+
+
+def test_legacy_key_of_another_chat_does_not_block(tmp_path):
+    adapter = FakeAdapter({"status": "submitted", "filled": 1, "reason": "", "shot": ""})
+    notifier = FakeNotifier()
+    handler, store = _handler(tmp_path, adapter, notifier)
+    try:
+        store.mark_message(legacy_form_key("778"))
+        status = asyncio.run(handler.handle("777", "https://x.test/f", Entry()))
+    finally:
+        store.close()
+    assert status == "form_done"
+    assert len(adapter.calls) == 1
+
+
+def test_new_runs_write_only_the_per_url_key(tmp_path):
+    adapter = FakeAdapter({"status": "submitted", "filled": 1, "reason": "", "shot": ""})
+    notifier = FakeNotifier()
+    handler, store = _handler(tmp_path, adapter, notifier)
+    try:
+        asyncio.run(handler.handle("777", "https://x.test/f", Entry()))
+        new_seen = store.message_seen(form_key("777", "https://x.test/f"))
+        legacy_seen = store.message_seen(legacy_form_key("777"))
+    finally:
+        store.close()
+    assert new_seen is True
+    assert legacy_seen is False

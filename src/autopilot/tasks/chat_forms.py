@@ -92,6 +92,15 @@ def form_key(chat_id: str, form_url: str) -> str:
     return f"form:{chat_id}:{digest}"
 
 
+def legacy_form_key(chat_id: str) -> str:
+    """Ключ дедупа ДО перехода на «чат + ссылка»: чат целиком.
+
+    В боевой БД такими ключами помечены уже обработанные (и отправленные!) анкеты.
+    Читаем их вечно: перестать — значит заново заполнить и отправить работодателю
+    вторую анкету. Пишем только новый ключ."""
+    return f"form:{chat_id}"
+
+
 class FormHandler:
     def __init__(
         self, adapter: SiteAdapter, brain: QwenBrain, store: Store, prompts: Prompts,
@@ -115,6 +124,10 @@ class FormHandler:
         key = form_key(chat_id, form_url)
         if self._store.message_seen(key):
             return "form_done"  # эту форму в этом чате уже обрабатывали
+        if self._store.message_seen(legacy_form_key(chat_id)):
+            # Метка старого формата (чат целиком) — анкета уже уходила работодателю.
+            logger.info("📝 Чат {}: форма помечена старым ключом — не трогаю", chat_id)
+            return "form_done"
         logger.info("📝 Чат {}: нашёл форму {} — заполняю", chat_id, form_url)
         res = await self._adapter.fill_form(
             form_url, self._answer, self._form_submit, self._cv_path,
