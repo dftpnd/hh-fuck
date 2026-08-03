@@ -60,15 +60,15 @@ async def fill_web_form(context, url: str, answer, submit: bool, cv_path=None,
 
     submit=False — до навигации ставим сетевой и DOM-барьер (guard.install): даже
     если агент всё-таки кликнет по кнопке без узнаваемой подписи, отправка физически
-    не уйдёт. Барьер держится на origin запрошенного url — тот же принцип, что и у
-    проверки клика в actions.validate."""
+    не уйдёт. Барьер режет все не-GET document/xhr/fetch без разбора origin (см.
+    guard.py — так же ловятся кросс-origin ATS-виджеты вроде Greenhouse/Lever);
+    sendBeacon и websocket под фильтр не попадают — за пределами этого барьера."""
     if brain is None:
         return {"status": "error", "filled": 0, "reason": "нет LLM", "shot": "", "url": url}
     page = await context.new_page()
     try:
-        guard_box = None
         if not submit:
-            guard_box = await guard.install(page, guard.origin_of(url))
+            await guard.install(page)
         await page.bring_to_front()
         await page.goto(url, wait_until="domcontentloaded", timeout=45000)
         await page.wait_for_timeout(3000)
@@ -79,8 +79,6 @@ async def fill_web_form(context, url: str, answer, submit: bool, cv_path=None,
             return {"status": "stuck", "filled": 0, "reason": gate, "shot": shot, "url": url}
 
         origin = guard.origin_of(page.url)
-        if guard_box is not None:
-            guard_box["origin"] = origin
 
         async def snap():
             return trim(await page.evaluate(COLLECT_JS))

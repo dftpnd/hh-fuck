@@ -70,8 +70,11 @@ class HhAdapter:
     async def leave_stale_chats(self, max_age_days: int) -> dict:
         return await self._chat.leave_stale_chats(max_age_days)
 
-    async def fill_form(self, url, answer, submit: bool, cv_path=None) -> dict:
-        return await self._chat.fill_form(url, answer, submit, cv_path)
+    async def fill_form(self, url, answer, submit: bool, cv_path=None, brain=None,
+                        shot_dir=None) -> dict:
+        return await self._chat.fill_form(
+            url, answer, submit, cv_path, brain=brain, shot_dir=shot_dir
+        )
 
     # --- вакансии (делегирование в HhListingsOps) ---
     async def open_listings(self) -> None:
