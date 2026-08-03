@@ -70,8 +70,9 @@ class QwenBrain:
         stop=stop_after_attempt(3),
         wait=wait_exponential(min=1, max=10),
     )
-    def _request(self, system: str, user: str) -> str:
-        logger.debug("LLM запрос: model={} tokens<={}", self._model, self._max_tokens)
+    def _request(self, system: str, user: str, max_tokens: int | None = None) -> str:
+        tokens = max_tokens if max_tokens is not None else self._max_tokens
+        logger.debug("LLM запрос: model={} tokens<={}", self._model, tokens)
         try:
             resp = self._client.chat.completions.create(
                 model=self._model,
@@ -79,7 +80,7 @@ class QwenBrain:
                     {"role": "system", "content": system},
                     {"role": "user", "content": user},
                 ],
-                max_tokens=self._max_tokens,
+                max_tokens=tokens,
                 temperature=0.6,
                 extra_body=self._extra_body(),
             )
@@ -89,12 +90,15 @@ class QwenBrain:
             raise
         content = (resp.choices[0].message.content or "").strip()
         if not content:
-            raise RuntimeError("LLM вернула пустой ответ (проверьте enable_thinking=false)")
+            raise RuntimeError(
+                "LLM вернула пустой ответ (проверьте enable_thinking=false либо весь "
+                "max_tokens ушёл на reasoning_tokens — увеличьте бюджет запроса)"
+            )
         return content
 
-    def complete(self, system: str, user: str) -> str:
+    def complete(self, system: str, user: str, max_tokens: int | None = None) -> str:
         try:
-            return self._request(system, user)
+            return self._request(system, user, max_tokens=max_tokens)
         except RetryError as exc:
             raise LlmUnavailable(_describe(exc.last_attempt.exception())) from exc
 

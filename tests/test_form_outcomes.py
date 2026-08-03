@@ -47,7 +47,7 @@ class FakeNotifier:
 
 
 class FakeBrain:
-    def complete(self, system, user):
+    def complete(self, system, user, max_tokens=None):
         return "Максим"
 
 

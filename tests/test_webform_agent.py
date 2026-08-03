@@ -1,15 +1,17 @@
 import asyncio
 
-from autopilot.site.webform.agent import MAX_STEPS, FormAgent
+from autopilot.site.webform.agent import MAX_STEPS, STEP_MAX_TOKENS, FormAgent
 
 
 class FakeBrain:
     def __init__(self, replies):
         self.replies = list(replies)
         self.asked = []
+        self.max_tokens_seen = []
 
-    def complete(self, system, user):
+    def complete(self, system, user, max_tokens=None):
         self.asked.append(user)
+        self.max_tokens_seen.append(max_tokens)
         return self.replies.pop(0) if self.replies else '{"action":"done","ref":-1}'
 
 
@@ -52,6 +54,19 @@ def test_fills_then_submits():
     assert res["status"] == "submitted"
     assert res["filled"] == 1
     assert page.acted == [("fill", 0), ("click", 1)]
+
+
+def test_step_call_uses_agent_token_budget():
+    """Reasoning-модель (deepseek-v4-flash) тратит сотни токенов на рассуждение
+    до короткого JSON-ответа — глобального LLM_MAX_TOKENS на это не хватает
+    (см. STEP_MAX_TOKENS в site/webform/agent.py). Без этой проверки регрессия
+    (возврат к дефолтному бюджету) молча вернёт пустой content на реальной странице."""
+    page = FakePage()
+    brain = FakeBrain(['{"action":"fill","ref":0}', '{"action":"click","ref":1}',
+                       '{"action":"done","ref":-1}'])
+    asyncio.run(_agent(brain).run(page.snap, page.act))
+    assert brain.max_tokens_seen
+    assert all(tokens == STEP_MAX_TOKENS for tokens in brain.max_tokens_seen)
 
 
 def test_no_submit_stops_before_click():
@@ -183,7 +198,7 @@ class DeadBrain:
         self.replies = list(replies)
         self.asked = []
 
-    def complete(self, system, user):
+    def complete(self, system, user, max_tokens=None):
         self.asked.append(user)
         if not self.replies:
             raise RuntimeError("LlmUnavailable: 502 Bad Gateway")

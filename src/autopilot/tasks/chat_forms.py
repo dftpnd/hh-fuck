@@ -19,6 +19,9 @@ from ..store import Store
 
 # Токен LLM «нет данных для поля» → поле оставить пустым (страховка → прочерк).
 _FORM_SKIP = "ПРОПУСТИТЬ"
+# У reasoning-моделей (deepseek-v4-flash) рассуждение перед коротким ответом на
+# поле анкеты само по себе съедает сотни токенов — см. STEP_MAX_TOKENS в webform/agent.py.
+FIELD_MAX_TOKENS = 4096
 # Профиль по умолчанию БЕЗ личных контактов. Полные факты (имя/телефон/почта/…) —
 # в конфиге (SiteBundle.form_facts), чтобы личные данные не попадали в репозиторий.
 _DEFAULT_FACTS = (
@@ -49,6 +52,7 @@ class FieldAnswerer:
                     f"Данные кандидата: {self._facts}\n"
                     "Верни РОВНО текст одного подходящего варианта, без пояснений."
                 ),
+                max_tokens=FIELD_MAX_TOKENS,
             )
         reply = self._brain.complete(
             system=self._prompts.chat_system,
@@ -62,6 +66,7 @@ class FieldAnswerer:
                 "дай короткое ПРАВДОПОДОБНОЕ значение по смыслу (импровизируй разумно, в духе "
                 "профиля). Если совсем никак — поставь прочерк «—»."
             ),
+            max_tokens=FIELD_MAX_TOKENS,
         )
         val = (reply or "").strip()
         if not val or _FORM_SKIP in val.upper():

@@ -11,6 +11,7 @@ from .actions import parse_action, validate
 from .snapshot import render, trim
 
 MAX_STEPS = 25
+STEP_MAX_TOKENS = 4096
 
 SYSTEM_PROMPT = (
     "Ты заполняешь анкету кандидата на сайте работодателя. На каждом шаге тебе дают "
@@ -61,7 +62,10 @@ class FormAgent:
             if not elements:
                 return self._result("stuck", filled, "на странице нет полей и кнопок", step)
             try:
-                raw = self._brain.complete(system=SYSTEM_PROMPT, user=self._prompt(elements, hint))
+                raw = self._brain.complete(
+                    system=SYSTEM_PROMPT, user=self._prompt(elements, hint),
+                    max_tokens=STEP_MAX_TOKENS,
+                )
             except Exception as exc:  # noqa: BLE001 — LLM отвалилась: см. докстринг run
                 return self._after_failure(submitted, filled, exc, step)
             action = parse_action(raw)
