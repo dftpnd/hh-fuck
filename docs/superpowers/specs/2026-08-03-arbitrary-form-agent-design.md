@@ -182,8 +182,9 @@ Playwright в юнит-тестах не поднимаем.
 - Роутер `chat_forms`: google-ссылка → `fill_google_form`, прочая → `fill_web_form` (моки).
 - Исходы: каждый из трёх даёт правильный статус и правильный набор отправленных сообщений
   (фейковый транспорт, как в `tests/test_outcome_notifier.py`); тупик метится, сбой — нет.
-- `snapshot.py` — на статичной HTML-строке через `page.set_content`, если Playwright доступен
-  в окружении тестов; иначе помечается `skipif`.
+- `snapshot.py` — юнит-тестами покрыты только `trim` и `render` (лимиты и формат промпта).
+  Сам `COLLECT_JS` браузерным тестом не покрывается: тест под `skipif` без Playwright в CI
+  молча зелёный и ничего не гарантирует. JS проверяется живьём командой `autopilot fill-form`.
 - Живая проверка руками: `autopilot fill-form https://global-generations.com/careers/jobs/fullstack --no-submit`
   перед тем, как включать путь в проход по чатам.
 
