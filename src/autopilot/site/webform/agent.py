@@ -42,8 +42,10 @@ class FormAgent:
     async def run(self, snap, act) -> dict:
         """Крутить цикл до отправки/тупика. snap() -> элементы, act(action, элементы).
 
-        Сбой snap/act не выпускается наружу: после клика по отправке страница уходит
-        на «спасибо», и следующий снимок падает с «Execution context was destroyed».
+        Сбой ЛЮБОГО из трёх внешних вызовов шага (snap, brain.complete, act) не
+        выпускается наружу: после клика по отправке страница уходит на «спасибо»,
+        и следующий снимок падает с «Execution context was destroyed», а LLM на
+        следующем шаге может отвалиться по сети — исход один и тот же.
         Если бы это исключение всплыло, факт отправки потерялся бы, чат ушёл бы в
         retry — и работодатель получил бы вторую анкету. Поэтому возвращаем НАКОПЛЕННОЕ
         состояние: было нажатие отправки → submitted, иначе → stuck с текстом сбоя."""
@@ -58,7 +60,10 @@ class FormAgent:
                 return self._after_failure(submitted, filled, exc, step)
             if not elements:
                 return self._result("stuck", filled, "на странице нет полей и кнопок", step)
-            raw = self._brain.complete(system=SYSTEM_PROMPT, user=self._prompt(elements, hint))
+            try:
+                raw = self._brain.complete(system=SYSTEM_PROMPT, user=self._prompt(elements, hint))
+            except Exception as exc:  # noqa: BLE001 — LLM отвалилась: см. докстринг run
+                return self._after_failure(submitted, filled, exc, step)
             action = parse_action(raw)
             if action is None:
                 misfires += 1

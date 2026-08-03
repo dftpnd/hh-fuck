@@ -174,3 +174,36 @@ def test_act_failure_does_not_propagate():
     res = asyncio.run(_agent(brain).run(page.snap, act))
     assert res["status"] == "stuck"
     assert "Timeout" in res["reason"]
+
+
+class DeadBrain:
+    """LLM, которая отвечает N раз, а потом падает — как LlmUnavailable/сеть."""
+
+    def __init__(self, replies):
+        self.replies = list(replies)
+        self.asked = []
+
+    def complete(self, system, user):
+        self.asked.append(user)
+        if not self.replies:
+            raise RuntimeError("LlmUnavailable: 502 Bad Gateway")
+        return self.replies.pop(0)
+
+
+def test_llm_failure_after_submit_reports_submitted():
+    """Шаг ПОСЛЕ клика по отправке: если бы падение LLM выпустилось наружу, чат ушёл
+    бы в retry без пометки — и работодатель получил бы вторую анкету."""
+    page = FakePage(vanishing=False)
+    brain = DeadBrain(['{"action":"click","ref":1}'])
+    res = asyncio.run(_agent(brain).run(page.snap, page.act))
+    assert res["status"] == "submitted"
+    assert page.acted.count(("click", 1)) == 1
+
+
+def test_llm_failure_before_submit_is_stuck():
+    page = FakePage()
+    brain = DeadBrain([])
+    res = asyncio.run(_agent(brain).run(page.snap, page.act))
+    assert res["status"] == "stuck"
+    assert "LlmUnavailable" in res["reason"]
+    assert page.acted == []
