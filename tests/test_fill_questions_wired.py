@@ -88,12 +88,6 @@ class _OpsQuestionsForm(HhListingsOps):
     async def _daily_limit_reached(self):
         return False
 
-    async def _likely_rejection(self):
-        return False
-
-    async def _page_says_responded(self):
-        return False
-
 
 def test_open_response_does_not_skip_on_questions():
     ops = _OpsQuestionsForm(_FormWithQuestionsPage(), None)

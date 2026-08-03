@@ -34,24 +34,14 @@ class FakeTransport:
         return self.ok
 
 
-class YesPositive:
-    def is_positive(self, text):
-        return True
-
-
-class NoPositive:
-    def is_positive(self, text):
-        return False
-
-
-def _notifier(tmp_path, transport, classifier):
+def _notifier(tmp_path, transport):
     store = Store(tmp_path / "db.sqlite")
-    return OutcomeNotifier(transport, store, classifier, "bulat", tmp_path), store
+    return OutcomeNotifier(transport, store, "bulat", tmp_path), store
 
 
 def test_interview_sends_once_and_dedups(tmp_path):
     tr = FakeTransport()
-    n, store = _notifier(tmp_path, tr, NoPositive())
+    n, store = _notifier(tmp_path, tr)
     try:
         asyncio.run(n.consider_interview(Entry(), Msg()))
         asyncio.run(n.consider_interview(Entry(), Msg()))  # повтор — дедуп
@@ -64,7 +54,7 @@ def test_interview_sends_once_and_dedups(tmp_path):
 
 def test_contacts_trigger(tmp_path):
     tr = FakeTransport()
-    n, store = _notifier(tmp_path, tr, NoPositive())
+    n, store = _notifier(tmp_path, tr)
     try:
         asyncio.run(n.consider_message(Entry(status=""), Msg(text="тг @hr_ivan_company")))
     finally:
@@ -73,20 +63,20 @@ def test_contacts_trigger(tmp_path):
     assert "Оставлены контакты" in tr.sent[0]
 
 
-def test_positive_trigger_via_llm(tmp_path):
+def test_attention_trigger(tmp_path):
     tr = FakeTransport()
-    n, store = _notifier(tmp_path, tr, YesPositive())
+    n, store = _notifier(tmp_path, tr)
     try:
         asyncio.run(n.consider_message(Entry(status=""), Msg(text="Хотим пригласить вас")))
     finally:
         store.close()
     assert len(tr.sent) == 1
-    assert "Позитивный ответ" in tr.sent[0]
+    assert "Нужен твой ответ" in tr.sent[0]
 
 
 def test_form_link_surfaced_in_ping(tmp_path):
     tr = FakeTransport()
-    n, store = _notifier(tmp_path, tr, YesPositive())
+    n, store = _notifier(tmp_path, tr)
     try:
         asyncio.run(n.consider_message(
             Entry(status=""),
@@ -100,7 +90,7 @@ def test_form_link_surfaced_in_ping(tmp_path):
 
 def test_no_form_line_when_no_form(tmp_path):
     tr = FakeTransport()
-    n, store = _notifier(tmp_path, tr, YesPositive())
+    n, store = _notifier(tmp_path, tr)
     try:
         asyncio.run(n.consider_message(Entry(status=""), Msg(text="Хотим пригласить вас")))
     finally:
@@ -117,7 +107,7 @@ def test_vacancy_and_resume_links(tmp_path):
         "https://hh.ru/vacancy/42", "applied", None,
     )
     n = OutcomeNotifier(
-        tr, store, NoPositive(), "bulat", tmp_path,
+        tr, store, "bulat", tmp_path,
         resume_url="https://hh.ru/resume/abc",
     )
     try:
@@ -132,7 +122,7 @@ def test_vacancy_and_resume_links(tmp_path):
 
 def test_vacancy_link_omitted_when_no_application(tmp_path):
     tr = FakeTransport()
-    n, store = _notifier(tmp_path, tr, NoPositive())
+    n, store = _notifier(tmp_path, tr)
     try:
         asyncio.run(n.consider_message(Entry(status=""), Msg(text="тг @hr_ivan_company")))
     finally:
@@ -150,7 +140,7 @@ def test_ping_records_notify_target(tmp_path):
             return 12345
 
     store = Store(tmp_path / "db.sqlite")
-    n = OutcomeNotifier(IdTransport(), store, NoPositive(), "bulat", tmp_path)
+    n = OutcomeNotifier(IdTransport(), store, "bulat", tmp_path)
     try:
         asyncio.run(n.consider_message(Entry(status=""), Msg(text="тг @hr_ivan_company")))
     finally:
@@ -167,7 +157,7 @@ def test_disabled_toggle_blocks_send(tmp_path):
 
     set_notifications_enabled(tmp_path, False)
     tr = FakeTransport()
-    n, store = _notifier(tmp_path, tr, YesPositive())
+    n, store = _notifier(tmp_path, tr)
     try:
         asyncio.run(n.consider_interview(Entry(), Msg()))
         asyncio.run(n.consider_message(Entry(status=""), Msg(text="Хотим пригласить вас")))
@@ -176,30 +166,20 @@ def test_disabled_toggle_blocks_send(tmp_path):
     assert tr.sent == []
 
 
-def test_disabled_transport_skips_llm(tmp_path):
-    class RecordingPositive:
-        def __init__(self):
-            self.calls = 0
-        def is_positive(self, text):
-            self.calls += 1
-            return True
-
+def test_disabled_transport_sends_nothing(tmp_path):
     tr = FakeTransport(enabled=False)
-    clf = RecordingPositive()
-    store = Store(tmp_path / "db.sqlite")
-    n = OutcomeNotifier(tr, store, clf, "bulat", tmp_path)
+    n, store = _notifier(tmp_path, tr)
     try:
         asyncio.run(n.consider_interview(Entry(), Msg()))
         asyncio.run(n.consider_message(Entry(status=""), Msg(text="Хотим пригласить вас")))
     finally:
         store.close()
     assert tr.sent == []
-    assert clf.calls == 0  # классификатор (LLM) не вызывается при выключенном транспорте
 
 
 def test_failed_send_not_deduped(tmp_path):
     tr = FakeTransport(ok=False)  # отправка не удалась
-    n, store = _notifier(tmp_path, tr, NoPositive())
+    n, store = _notifier(tmp_path, tr)
     try:
         asyncio.run(n.consider_interview(Entry(), Msg()))
         tr.ok = True  # сеть починилась
@@ -211,7 +191,7 @@ def test_failed_send_not_deduped(tmp_path):
 
 def test_quote_sent_in_full_with_newlines(tmp_path):
     tr = FakeTransport()
-    n, _ = _notifier(tmp_path, tr, YesPositive())
+    n, _ = _notifier(tmp_path, tr)
     long_text = "Здравствуйте!\nЭто длинное сообщение работодателя. " + "Детали. " * 100
     asyncio.run(n.consider_message(Entry(), Msg(text=long_text)))
     sent = tr.sent[0]

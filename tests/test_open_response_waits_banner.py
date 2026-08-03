@@ -1,16 +1,17 @@
-"""Гонка детекта «уже откликались» с клиентским рендером hh.
+"""Детект «уже откликались» — на СТРАНИЦЕ ВАКАНСИИ, до формы отклика.
 
-Плашка «Вы откликнулись»/«Вас пригласили» рисуется JS позже domcontentloaded:
-мгновенная проверка её пропускала, бот заполнял письмо (hh сохранял черновик),
-а отправку останавливал только SubmitNotFound. open_response обязан ЖДАТЬ,
-пока появится либо плашка (→ AlreadyApplied), либо сама форма отклика.
+Открытие формы (vacancy_response?vacancyId=…) у hh само создаёт отклик без
+письма, поэтому проверять там уже поздно: раньше каждая такая вакансия уходила
+работодателю пустым откликом, а мы записывали её как «уже откликались».
+Маркеры на вакансии рисует JS с задержкой — детект обязан ждать их появления.
 """
 import asyncio
 
 import pytest
 
-from autopilot.site.base import AlreadyApplied, Listing
+from autopilot.site.base import AlreadyApplied, LikelyRejection, Listing, SubmitNotFound
 from autopilot.site.hh_listings import HhListingsOps
+from autopilot.site.hh_selectors import Sel
 
 RESPONSE_URL = "https://hh.ru/applicant/vacancy_response?vacancyId=1"
 
@@ -23,7 +24,7 @@ class _Loc:
         return self._n
 
 
-class _LateBannerPage:
+class _Page:
     def __init__(self):
         self.polls = 0
 
@@ -35,7 +36,7 @@ class _LateBannerPage:
         pass
 
     async def wait_for_timeout(self, ms):
-        pass
+        self.polls += 1
 
     async def evaluate(self, script):
         return False
@@ -44,51 +45,59 @@ class _LateBannerPage:
         return _Loc(0)
 
 
-class _OpsLateBanner(HhListingsOps):
-    async def _daily_limit_reached(self):
-        return False
-
-    async def _page_says_responded(self):
-        self._page.polls += 1
-        return self._page.polls >= 3
-
-
 def _listing():
     return Listing(id="1", title="Go dev", body="", url="https://hh.ru/vacancy/1")
 
 
-def test_banner_rendered_late_still_detected():
-    page = _LateBannerPage()
-    ops = _OpsLateBanner(page, None)
-    with pytest.raises(AlreadyApplied):
-        asyncio.run(ops.open_response(_listing()))
-    assert page.polls >= 3, "детект должен опрашивать плашку, а не проверять один раз"
+class _LateRespondedPage(_Page):
+    """Маркер отклика («Чат») появляется только на третьем опросе."""
 
-
-class _ChatButtonPage(_LateBannerPage):
     def locator(self, sel):
-        return _Loc(1 if "open-vacancy-chat" in sel else 0)
+        if sel == Sel.vacancy_responded:
+            return _Loc(1 if self.polls >= 2 else 0)
+        return _Loc(0)
 
 
-class _OpsNoBanner(HhListingsOps):
+def test_responded_marker_rendered_late_still_detected():
+    page = _LateRespondedPage()
+    ops = HhListingsOps(page, None)
+    with pytest.raises(AlreadyApplied):
+        asyncio.run(ops._check_vacancy_state(page, _listing()))
+    assert page.polls >= 2, "маркер надо опрашивать, а не проверять один раз"
+
+
+class _AppliablePage(_Page):
+    """Свежая вакансия: видна кнопка «Откликнуться», отклика ещё нет."""
+
+    def locator(self, sel):
+        return _Loc(1 if sel == Sel.vacancy_apply_button else 0)
+
+
+def test_apply_button_means_not_applied_yet():
+    page = _AppliablePage()
+    ops = HhListingsOps(page, None)
+    asyncio.run(ops._check_vacancy_state(page, _listing()))
+    assert page.polls == 0, "кнопка отклика видна сразу — не ждать весь таймаут"
+
+
+class _RejectionPage(_AppliablePage):
+    async def evaluate(self, script):
+        return "отказ" in script
+
+
+def test_rejection_forecast_stops_before_form():
+    page = _RejectionPage()
+    ops = HhListingsOps(page, None)
+    with pytest.raises(LikelyRejection):
+        asyncio.run(ops._check_vacancy_state(page, _listing()))
+
+
+class _Ops(HhListingsOps):
     async def _daily_limit_reached(self):
-        return False
-
-    async def _page_says_responded(self):
         return False
 
     async def _dump_buttons(self):
         return ""
-
-
-def test_chat_button_means_already_applied():
-    """Кнопка «Чат» по отклику — DOM-признак диалога: отклик точно был, даже если
-    текст плашки неизвестен. Детект мгновенный, без ожидания всех 5 секунд."""
-    page = _ChatButtonPage()
-    ops = _OpsNoBanner(page, None)
-    with pytest.raises(AlreadyApplied):
-        asyncio.run(ops.open_response(_listing()))
-    assert page.polls <= 1, "кнопка чата видна сразу — не ждать весь таймаут"
 
 
 class _ClickableLoc(_Loc):
@@ -104,7 +113,7 @@ class _ClickableLoc(_Loc):
         self._pg.clicked.append(self._sel)
 
 
-class _RelocationPage(_LateBannerPage):
+class _RelocationPage(_Page):
     """Модалка «вакансия в другой стране»: подтверждение открывает форму."""
 
     def __init__(self):
@@ -122,18 +131,16 @@ class _RelocationPage(_LateBannerPage):
 
 def test_relocation_warning_confirmed_and_form_opens():
     page = _RelocationPage()
-    ops = _OpsNoBanner(page, None)
+    ops = _Ops(page, None)
     asyncio.run(ops.open_response(_listing()))
     assert any("relocation-warning-confirm" in c for c in page.clicked), \
         "модалку «в другой стране» надо подтверждать"
 
 
 def test_nothing_appears_soft_skip():
-    """Ни плашки, ни формы за весь таймаут — не тратим LLM и не заполняем вслепую:
-    мягкий пропуск (SubmitNotFound), вакансия остаётся в пуле."""
-    from autopilot.site.base import SubmitNotFound
-
-    page = _LateBannerPage()
-    ops = _OpsNoBanner(page, None)
+    """Полей формы нет за весь таймаут — приложить письмо некуда: мягкий пропуск
+    (SubmitNotFound), вакансия остаётся в пуле."""
+    page = _Page()
+    ops = _Ops(page, None)
     with pytest.raises(SubmitNotFound):
         asyncio.run(ops.open_response(_listing()))

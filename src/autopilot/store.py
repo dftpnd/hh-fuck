@@ -126,8 +126,9 @@ CREATE TABLE IF NOT EXISTS profile_meta (
 CREATE TABLE IF NOT EXISTS scan_runs (
     profile TEXT NOT NULL,
     ran_on  TEXT NOT NULL,
-    PRIMARY KEY (profile, ran_on)
+    ran_at  TEXT NOT NULL DEFAULT (datetime('now','localtime'))
 );
+CREATE INDEX IF NOT EXISTS idx_scan_runs_day ON scan_runs(profile, ran_on);
 """
 
 
@@ -234,6 +235,25 @@ class Store:
         if "unavailable" not in q_cols:
             self._conn.execute(
                 "ALTER TABLE queue ADD COLUMN unavailable INTEGER NOT NULL DEFAULT 0"
+            )
+        # scan_runs: раньше был PK (profile, ran_on) — «один скан в сутки» на уровне
+        # схемы. Теперь сканов несколько за день, поэтому строка на КАЖДЫЙ запуск
+        # со временем (ran_at); старые дни переносим как полночь.
+        sr_cols = {r[1] for r in self._conn.execute("PRAGMA table_info(scan_runs)")}
+        if sr_cols and "ran_at" not in sr_cols:
+            self._conn.executescript(
+                """
+                CREATE TABLE scan_runs_new (
+                    profile TEXT NOT NULL,
+                    ran_on  TEXT NOT NULL,
+                    ran_at  TEXT NOT NULL DEFAULT (datetime('now','localtime'))
+                );
+                INSERT INTO scan_runs_new(profile, ran_on, ran_at)
+                    SELECT profile, ran_on, ran_on || ' 00:00:00' FROM scan_runs;
+                DROP TABLE scan_runs;
+                ALTER TABLE scan_runs_new RENAME TO scan_runs;
+                CREATE INDEX IF NOT EXISTS idx_scan_runs_day ON scan_runs(profile, ran_on);
+                """
             )
         pm_cols = {r[1] for r in self._conn.execute("PRAGMA table_info(profile_meta)")}
         if pm_cols and "ranked_count" not in pm_cols:
@@ -625,11 +645,29 @@ class Store:
 
     def mark_scan_run(self, profile: str) -> None:
         self._conn.execute(
-            "INSERT OR IGNORE INTO scan_runs(profile, ran_on) "
-            "VALUES (?, date('now','localtime'))",
+            "INSERT INTO scan_runs(profile, ran_on, ran_at) "
+            "VALUES (?, date('now','localtime'), datetime('now','localtime'))",
             (profile,),
         )
         self._conn.commit()
+
+    def scans_today(self, profile: str) -> int:
+        """Сколько сканов профиль отработал за сегодня (для лимита N в сутки)."""
+        cur = self._conn.execute(
+            "SELECT COUNT(*) FROM scan_runs "
+            "WHERE profile = ? AND ran_on = date('now','localtime')",
+            (profile,),
+        )
+        return int(cur.fetchone()[0])
+
+    def scan_age_minutes(self, profile: str) -> int | None:
+        """Минут с последнего скана профиля; None — не сканировали ни разу."""
+        row = self._conn.execute(
+            "SELECT CAST((julianday('now','localtime') - julianday(MAX(ran_at))) * 1440 "
+            "AS INTEGER) FROM scan_runs WHERE profile = ?",
+            (profile,),
+        ).fetchone()
+        return None if not row or row[0] is None else max(0, int(row[0]))
 
     def last_scan_date(self, profile: str) -> str | None:
         row = self._conn.execute(
@@ -670,6 +708,8 @@ class Store:
             "found_today": self.found_today(profile),
             "enriched_today": self.enriched_today(profile),
             "last_scan_date": self.last_scan_date(profile),
+            "scans_today": self.scans_today(profile),
+            "scan_age_min": self.scan_age_minutes(profile),
             "top": self.get_top(profile),
             "ranked": self.get_ranked_count(profile),
             "applied_today": self.applied_today(profile),

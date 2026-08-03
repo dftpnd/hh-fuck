@@ -27,14 +27,6 @@ from .base import (
 from .hh_captcha import is_captcha, wait_out_captcha
 from .hh_selectors import Sel, match_option, vacancy_id
 
-# Только формы с «вы/вас/ваш»: голое «уже отклик…» матчится на счётчик hh
-# «уже откликнулись N человек» (страница вакансии, куда hh редиректит например
-# при предупреждении о другой стране) и давало ложные already.
-RESPONDED_PATTERN = (
-    "вы откликнулись|вы уже отклика|ваш отклик"
-    "|вас пригласили|вам отказали|смотреть отклик"
-)
-
 
 class HhListingsOps:
     def __init__(
@@ -143,6 +135,11 @@ class HhListingsOps:
     async def read_listing_details(self, listing: Listing) -> str:
         """Открывает вакансию в НОВОЙ вкладке, читает полное описание, закрывает.
 
+        Здесь же — проверки «уже откликались» и «прогноз отказа»: страница вакансии
+        читается безопасно, а переход на форму отклика (response_url) у hh САМ создаёт
+        пустой отклик без письма. Поэтому всё, что решает «не откликаемся», должно
+        вылетать ОТСЮДА, до открытия формы.
+
         Путь ОТКЛИКА: браузер уже открыт, читаем JD для письма. Обогащение пула
         (enrich) браузер не использует — там HTTP (см. site.hh_fetch)."""
         if not listing.url:
@@ -159,6 +156,7 @@ class HhListingsOps:
                 page, self._on_captcha, "чтение вакансии"
             ):
                 return ""
+            await self._check_vacancy_state(page, listing)
             desc = page.locator(Sel.vacancy_description).first
             if await desc.count() == 0:
                 logger.warning("hh: описание не найдено для '{}'", listing.title)
@@ -170,10 +168,32 @@ class HhListingsOps:
         finally:
             await page.close()
 
+    async def _check_vacancy_state(self, page: Page, listing: Listing) -> None:
+        """На СТРАНИЦЕ ВАКАНСИИ: отклик уже есть? hh прогнозирует отказ?
+
+        Кнопки рендерит JS, поэтому ждём до ~5с появления любого из маркеров:
+        «Откликнуться» (отклика нет) либо «Чат»/«Откликнуться повторно»/«Приложить
+        сопроводительное» (отклик есть). Не дождались — идём дальше: форма отклика
+        сама разберётся, а лишний AlreadyApplied выкинул бы годную вакансию."""
+        for _ in range(10):
+            if await page.locator(Sel.vacancy_responded).count() > 0:
+                logger.info("hh: на '{}' уже есть отклик — пропускаю", listing.title)
+                raise AlreadyApplied(listing.title)
+            if await page.locator(Sel.vacancy_apply_button).count() > 0:
+                break
+            await page.wait_for_timeout(500)
+        if await self._likely_rejection(page):
+            logger.info("hh: hh прогнозирует отказ на '{}' — пропускаю", listing.title)
+            raise LikelyRejection(listing.title)
+
     async def open_response(self, listing: Listing) -> None:
-        """Открыть форму отклика и проверить состояние страницы ДО генерации письма:
-        капча/недоступна/лимит/уже откликались/прогноз отказа/вопросы работодателя.
-        Все «не откликаемся»-исходы вылетают отсюда — LLM ещё не тратился."""
+        """Открыть форму отклика. ВАЖНО: сам переход на response_url у hh создаёт
+        отклик (пустой, без письма) — это точка невозврата, поэтому звать можно
+        только с ГОТОВЫМ письмом на руках. Все проверки «не откликаемся» сделаны
+        раньше, на странице вакансии (_check_vacancy_state).
+
+        Здесь остаются исходы, видимые только на форме: капча / вакансия недоступна /
+        суточный лимит / состояние формы."""
         vid = listing.id if listing.id.isdigit() else vacancy_id(listing.url)
         await self._page.goto(
             Sel.response_url.format(vid=vid), wait_until="domcontentloaded"
@@ -205,43 +225,27 @@ class HhListingsOps:
             logger.warning("hh: суточный лимит откликов исчерпан (200/24ч)")
             raise DailyLimitReached(listing.title)
 
-        # Уже откликались (нет в нашей БД) — hh не покажет форму → мягкий пропуск.
-        # Плашка и форма рендерятся клиентским JS с задержкой: одиночная проверка
-        # гонялась с рендером и пропускала плашку (25.07 — повторные письма-черновики),
-        # поэтому ждём, что появится ЛИБО плашка, ЛИБО признак формы.
-        await self._wait_already_or_form(listing)
-
-        # hh сам прогнозирует отказ («Скорее всего, будет отказ») — не тратим отклик.
-        if await self._likely_rejection():
-            logger.info("hh: hh прогнозирует отказ на '{}' — пропускаю", listing.title)
-            raise LikelyRejection(listing.title)
+        # Ждём поля формы. Плашка «вы откликнулись» здесь НЕ повод уйти: чаще всего
+        # это отклик, который hh только что создал нашим же переходом — письмо к нему
+        # ещё нужно приложить. Настоящие «уже откликались» отсеяны на вакансии.
+        await self._wait_form(listing)
 
         # Вопросы работодателя вакансию НЕ пропускают: их заполняет submit_response
         # (_fill_questions), а решает штатный submit-гейт — обязательный без ответа
         # оставит кнопку неактивной и отклик мягко пропустится.
 
-    async def _wait_already_or_form(self, listing: Listing) -> None:
-        """До ~5с опрашиваем страницу — что появится раньше:
+    async def _wait_form(self, listing: Listing) -> None:
+        """До ~5с ждём, пока клиентский JS дорисует форму:
 
-        * признак состоявшегося отклика → AlreadyApplied. Два маркера: текстовая
-          плашка («вы откликнулись»/«пригласили»/«отказали») и DOM-кнопка чата по
-          отклику (open-vacancy-chat) — она надёжнее текста и ловит состояния с
-          неизвестной формулировкой плашки;
-        * признак формы (кнопка отправки/поле письма/вопросы) → продолжаем отклик;
+        * признак формы (кнопка отправки/поле письма/тоггл/вопросы) → продолжаем;
         * модалка «вакансия в другой стране» → жмём «Все равно откликнуться» и
           ждём форму дальше (hh редиректит на страницу вакансии с предупреждением,
           отклик открывается только после подтверждения).
 
         Ничего не появилось за весь таймаут — страница в неизвестном состоянии:
-        НЕ тратим LLM и не заполняем вслепую — мягкий пропуск (SubmitNotFound),
-        вакансия остаётся в пуле, серия таких подряд прекращает проход."""
+        не заполняем вслепую — мягкий пропуск (SubmitNotFound), вакансия остаётся
+        в пуле, серия таких подряд прекращает проход."""
         for _ in range(10):
-            already = await self._page_says_responded() or (
-                await self._page.locator(Sel.response_chat_link).count() > 0
-            )
-            if already:
-                logger.info("hh: на '{}' уже был отклик — пропускаю", listing.title)
-                raise AlreadyApplied(listing.title)
             if await self._page.locator(Sel.relocation_confirm).count() > 0:
                 logger.info(
                     "hh: '{}' в другой стране — подтверждаю «Все равно откликнуться»",
@@ -255,8 +259,8 @@ class HhListingsOps:
                     return
             await self._page.wait_for_timeout(500)
         logger.warning(
-            "hh: на форме '{}' не появились ни плашка, ни поля — пропускаю без "
-            "отклика. Кнопки на странице: {}", listing.title, await self._dump_buttons(),
+            "hh: на форме '{}' не появились поля — письмо приложить нечем. "
+            "Кнопки на странице: {}", listing.title, await self._dump_buttons(),
         )
         raise SubmitNotFound(listing.title)
 
@@ -341,21 +345,11 @@ class HhListingsOps:
         except Exception:  # noqa: BLE001
             return "не удалось прочитать"
 
-    async def _page_says_responded(self) -> bool:
-        """Текстовая плашка «мы уже откликались» (включая ответ работодателя:
-        «Вас пригласили» / «Вам отказали» — это тоже состоявшийся отклик)."""
+    async def _likely_rejection(self, page: Page) -> bool:
+        """hh показал прогноз отказа («Скорее всего, будет отказ») — по любой причине
+        (уровень языка, опыт и т.п.). Тогда отклик не отправляем."""
         try:
-            return await self._page.evaluate(
-                f"()=>/{RESPONDED_PATTERN}/i.test(document.body.innerText||'')"
-            )
-        except Exception:  # noqa: BLE001
-            return False
-
-    async def _likely_rejection(self) -> bool:
-        """hh показал на странице отклика прогноз отказа («Скорее всего, будет отказ»)
-        — по любой причине (уровень языка, опыт и т.п.). Тогда отклик не отправляем."""
-        try:
-            return await self._page.evaluate(
+            return await page.evaluate(
                 r"()=>/скорее всего.{0,20}отказ/i.test(document.body.innerText||'')"
             )
         except Exception:  # noqa: BLE001
@@ -394,6 +388,7 @@ class HhListingsOps:
             texts = [(await options.nth(j).inner_text()).strip() for j in range(m)]
             specs.append((block, question, texts))
 
+        logger.info("hh: 💭 отвечаю на вопросы работодателя (LLM): {}", n)
         answers = await asyncio.gather(
             *(asyncio.to_thread(answer_question, q, texts) for _b, q, texts in specs)
         )

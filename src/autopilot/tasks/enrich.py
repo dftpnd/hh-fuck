@@ -62,6 +62,7 @@ class PoolEnricher:
         for vid, title, url in rows:
             if self._pause is not None:
                 await self._pause.wait_if_paused()
+            logger.info("🔍 Открываю вакансию ({}/{}): {}", done + 1, len(rows), title)
             try:
                 body, published, employer = await self._fetcher.fetch_vacancy(url or vid)
             except VacancyUnavailable:

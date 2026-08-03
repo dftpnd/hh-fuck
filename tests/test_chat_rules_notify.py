@@ -22,19 +22,19 @@ def test_has_contacts_ignores_long_number_ids():
     assert not chat_rules.has_contacts("Артикул заказа 1234567890")
 
 
-def test_positive_keyword_hit():
-    assert chat_rules.positive_keyword_hit("Хотим пригласить вас на собеседование")
-    assert chat_rules.positive_keyword_hit("Готовы предложить оффер")
-    assert not chat_rules.positive_keyword_hit("Пришлите тестовое задание до пятницы")
-
-
-def test_positive_keyword_hit_invitation_to_talk():
-    assert chat_rules.positive_keyword_hit(
-        "Когда будет удобно пообщаться по видео и обсудить вакансию и ваш опыт?"
+def test_assistant_digest_is_noise():
+    assert chat_rules.looks_like_assistant_digest(
+        "ИИ-Помощник получил согласие соискателя откликнуться на вакансию, уточнил "
+        "следующую информацию.\n\nВ разговоре с кандидатом я узнал:"
     )
-    assert chat_rules.positive_keyword_hit("Хотели бы с вами связаться и обсудить детали")
-    assert chat_rules.positive_keyword_hit("У вас интересное резюме")
-    assert not chat_rules.positive_keyword_hit("Уточните ваш опыт работы с Postgres")
+    assert not chat_rules.looks_like_assistant_digest("Расскажите про опыт с Airflow")
+
+
+def test_vacancy_invitation_is_noise():
+    assert chat_rules.looks_like_vacancy_invitation(
+        "Ответьте на приглашение, даже если оно вам не интересно."
+    )
+    assert not chat_rules.looks_like_vacancy_invitation("Приглашаем вас на собеседование")
 
 
 def test_find_form_link_known_hosts():

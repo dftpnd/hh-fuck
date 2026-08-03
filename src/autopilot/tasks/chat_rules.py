@@ -85,7 +85,7 @@ def status_is_rejection(status: str) -> bool:
     return any(mk in s for mk in _REJECT_STATUS_MARKERS)
 
 
-# --- Позитивные исходы (для TG-уведомлений) ---
+# --- Кому отдать ход: контакты (сразу пользователю) и шум (молчим) ---
 
 # Телефон РФ: ведущий +7/8/7 и 10 национальных цифр, между цифрами допустимы
 # пробелы/скобки/дефисы. Так не ловим голые длинные числа (id вакансий, артикулы).
@@ -99,15 +99,27 @@ _CONTACT_URL_RE = re.compile(
     r"zoom\.us/|telemost\.yandex\.)", re.IGNORECASE
 )
 
-# Маркеры позитивного исхода — дешёвый гейт перед LLM (как _REJECT_MARKERS).
-_POSITIVE_MARKERS = (
-    "пригласить", "приглашаем", "приглашение", "оффер", "предложить работу",
-    "готовы предложить", "хотим предложить", "созвон", "созвониться", "свяжемся",
-    "свяжется", "выйти на связь", "пройти собеседование", "назначить собеседование",
-    "понравил", "заинтересовал", "берём", "выходите", "оформ",
-    "связат", "пообща", "обсуд", "видео", "интересное резюме",
-    "когда удобно", "когда вам удобно", "когда будет удобно",
+# Сводка ИИ-помощника hh: пересказ уже заданных нам вопросов и наших ответов.
+# Ответа не ждёт — ни отвечать, ни пинговать не нужно.
+_ASSISTANT_DIGEST_MARKERS = (
+    "ии-помощник получил согласие", "ии помощник получил согласие",
+    "в разговоре с кандидатом я узнал",
 )
+
+# Приглашение бота-помощника hh на ЧУЖУЮ вакансию: отвечать нечем (только кнопка).
+_INVITATION_MARKERS = ("ответьте на приглашение",)
+
+
+def looks_like_assistant_digest(text: str) -> bool:
+    """Сводка ИИ-помощника hh о нашем же опросе (не вопрос к нам)."""
+    low = (text or "").lower()
+    return any(mk in low for mk in _ASSISTANT_DIGEST_MARKERS)
+
+
+def looks_like_vacancy_invitation(text: str) -> bool:
+    """Приглашение бота-помощника hh откликнуться на вакансию (ответ — только кнопкой)."""
+    low = (text or "").lower()
+    return any(mk in low for mk in _INVITATION_MARKERS)
 
 
 def has_contacts(text: str) -> bool:
@@ -119,12 +131,6 @@ def has_contacts(text: str) -> bool:
         or _CONTACT_URL_RE.search(t)
         or _PHONE_RE.search(t)
     )
-
-
-def positive_keyword_hit(text: str) -> bool:
-    """Дешёвый keyword-гейт позитива (без совпадений LLM не зовём)."""
-    low = (text or "").lower()
-    return any(mk in low for mk in _POSITIVE_MARKERS)
 
 
 def find_form_url(messages: list[ChatMessage]) -> str | None:

@@ -1,6 +1,7 @@
-"""Диалог-вопросник с ботом-работодателем (SRP: провести переписку «вопрос-ответ»).
+"""Диалог-вопросник с работодателем (SRP: провести переписку «вопрос-ответ»).
 
-Отвечаем боту, пока он задаёт новые вопросы, и лишь потом идём дальше. Отвечаем ВСЕГДА
+Отвечаем, пока собеседник задаёт вопросы, на которые триаж разрешил ответить за
+соискателя, — и боту-ассистенту, и живому рекрутёру. Отвечаем ВСЕГДА
 своим текстом: кнопки-заготовки чата hh («У меня есть профильный опыт» и т.п.) не
 используем — сайт часто предлагает нерелевантные варианты, а не ответ на вопрос.
 """
@@ -19,6 +20,7 @@ from ..store import Store
 from . import chat_rules
 from .guard import ActionGuard
 from .rejection import RejectionClassifier
+from .triage import ANSWERABLE, MessageTriage
 
 _WAIT_REPLY_TIMEOUT_S = 25  # ждём следующий вопрос бота недолго — иначе «подвисает»
 _WAIT_REPLY_POLL_S = 3
@@ -45,7 +47,8 @@ class DialogResponder:
     def __init__(
         self, adapter: SiteAdapter, brain: QwenBrain, store: Store,
         guard: ActionGuard, prompts: Prompts, rejection: RejectionClassifier,
-        pause_gate: PauseGate | None = None, profile: str = "fullstack",
+        triage: MessageTriage, pause_gate: PauseGate | None = None,
+        profile: str = "fullstack",
     ) -> None:
         self._adapter = adapter
         self._brain = brain
@@ -53,6 +56,7 @@ class DialogResponder:
         self._guard = guard
         self._prompts = prompts
         self._rejection = rejection
+        self._triage = triage
         self._pause = pause_gate
         self._profile = profile
 
@@ -89,8 +93,10 @@ class DialogResponder:
                 self._store.mark_message(last.id)
                 logger.info("Бот завершил опрос: {}", last.text[:60])
                 break
-            if chat_rules.is_human_sender(last.author_name):
-                logger.info("По ходу опроса написал человек ({}) — дальше сам", last.author_name)
+            if self._triage.classify(messages) != ANSWERABLE:
+                # Ответ больше не за нами: диалог не помечаем обработанным — следующий
+                # проход по чату переоткроет его и решит, звать пользователя или молчать.
+                logger.info("По ходу опроса ответ не за нами — выхожу: {}", last.text[:60])
                 break
         return answered_any
 
@@ -121,11 +127,16 @@ class DialogResponder:
             self._store.mark_message(last.id)
             return False
 
+        writes_human = chat_rules.is_human_sender(last.author_name)
         reply = self._brain.complete(
             system=self._prompts.chat_system,
             user=(
                 "Переписка с работодателем (снизу — новее):\n"
                 + self._transcript(messages)
+                + ("\n\nПоследнее сообщение написал живой рекрутёр: пиши как человек "
+                   "человеку, без канцелярита, ничего не выдумывай — только то, что есть "
+                   "в резюме и переписке."
+                   if writes_human else "")
                 + "\n\nОтветь на ПОСЛЕДНЕЕ сообщение работодателя ПО СУЩЕСТВУ:\n"
                 "— ГЛАВНОЕ: если в сообщении есть КОНКРЕТНЫЙ вопрос — ОТВЕТЬ на него по "
                 "существу, опираясь на переписку и профиль. «Расскажите/опишите, на каких "

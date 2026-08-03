@@ -4,6 +4,7 @@
 Разделение ответственностей:
 - chat_rules      — чистые предикаты (собес/человек/финал/2дня/форма/отказ-по-статусу);
 - RejectionClassifier — отказ ли по тексту (keyword-гейт + LLM);
+- MessageTriage   — отвечаем сами / нужен пользователь / молчим;
 - DialogResponder — диалог-вопросник (текстовые ответы, ожидание следующего вопроса);
 - FormHandler     — присланные Google-формы;
 - ChatCleaner     — массовая очистка старых/отказных чатов.
@@ -24,6 +25,7 @@ from .chat_dialog import DialogResponder
 from .chat_forms import FormHandler
 from .guard import ActionGuard
 from .rejection import RejectionClassifier
+from .triage import ANSWERABLE, NEEDS_USER, MessageTriage
 
 # Предохранитель на число просмотренных диалогов за проход (свежих ≤2д обычно меньше).
 _MAX_RECENT_CHATS = 100
@@ -38,7 +40,7 @@ class ChatState:
     ANSWERED = "answered"        # ответили боту-ассистенту
     LEFT = "left"                # вышли из чата (отказ)
     INTERVIEW = "interview"      # назначено собеседование — не вмешиваемся
-    HUMAN = "human"              # пишет живой рекрутёр — ведёт пользователь сам
+    HUMAN = "human"              # нужен сам пользователь — отдали в TG
     FINAL = "final"              # бот завершил опрос
     FORM_DONE = "form_done"      # анкета заполнена/отправлена
     FORM_MANUAL = "form_manual"  # анкета заполнена, доделать вручную
@@ -71,8 +73,10 @@ class ChatResponder:
         self._pause = pause_gate
         self._notify = notifier
         self._rejection = RejectionClassifier(brain)
+        self._triage = MessageTriage(brain)
         self._dialog = DialogResponder(
-            adapter, brain, store, guard, prompts, self._rejection, self._pause, profile
+            adapter, brain, store, guard, prompts, self._rejection, self._triage,
+            self._pause, profile,
         )
         self._forms = FormHandler(
             adapter, brain, store, prompts, form_submit, cv_path, form_facts, profile
@@ -175,11 +179,15 @@ class ChatResponder:
           отказ по тексту (keyword+LLM)    → выходим (LEFT)
           бот завершил опрос (looks_final) → FINAL
           это сообщение уже обрабатывали   → idle
-          пишет живой рекрутёр             → HUMAN (ведёт пользователь)
-          иначе                            → отвечаем текстом (ANSWERED/idle)
+          оставлены контакты               → пинг в TG, HUMAN
+          триаж: нужен пользователь        → пинг в TG, HUMAN
+          триаж: отвечаем сами             → отвечаем текстом (ANSWERED/idle)
+          триаж: ответа не ждут            → молчим (idle)
 
-        Побочный эффект: ветка INTERVIEW и позитивное/контактное сообщение
-        работодателя дополнительно шлют TG-уведомление (не меняет ветку).
+        Живой рекрутёр больше не стоп-кран: на его конкретный вопрос («готовы
+        выполнить тестовое?», «какой грейд?») отвечаем так же, как боту-ассистенту.
+        В TG уходит только то, где нужен сам пользователь — слоты, деньги, сроки,
+        личный контакт, оффер, — плюс назначенное собеседование.
         """
         chat_id = entry.id
         messages = await self._adapter.read_chat(chat_id)
@@ -208,19 +216,30 @@ class ChatResponder:
         if chat_rules.looks_final(last.text):
             self._store.mark_message(last.id)
             return ChatState.FINAL
-        if self._notify is not None:
-            await self._notify.consider_message(entry, last)
         if self._store.message_seen(last.id):
             return ChatState.IDLE  # это сообщение уже обрабатывали (дедуп по id)
+        # Контакты для связи — сразу пользователю, без траты LLM на триаж.
+        if chat_rules.has_contacts(last.text):
+            return await self._to_user(chat_id, entry, last, "оставлены контакты")
+        route = self._triage.classify(messages)
+        if route == NEEDS_USER:
+            return await self._to_user(chat_id, entry, last, "нужен ты")
+        if route != ANSWERABLE:
+            logger.info("Чат {}: ответа не ждут — молчу ({})", chat_id, last.text[:50])
+            self._store.mark_message(last.id)
+            return ChatState.IDLE
         # Переспрос уже отвеченного вопроса (новый id) НЕ отсекаем здесь: пусть уйдёт в
         # respond() — там дедуп от повторного текста + фолбэк на кнопку, если бот зациклился.
-        # Отвечаем ТОЛЬКО ботам-ассистентам; живого рекрутёра ведёт пользователь сам.
-        if chat_rules.is_human_sender(last.author_name):
-            logger.info("Чат {}: пишет человек ({}) — не отвечаю автоматически", chat_id, last.author_name)
-            self._store.mark_message(last.id)
-            return ChatState.HUMAN
         answered = await self._dialog.respond(chat_id, messages)
         return ChatState.ANSWERED if answered else ChatState.IDLE
+
+    async def _to_user(self, chat_id: str, entry, last, reason: str) -> str:
+        """Отдать диалог пользователю: пинг в TG (если включён) и пометка сообщения."""
+        if self._notify is not None:
+            await self._notify.consider_message(entry, last)
+        logger.info("Чат {}: {} — отдаю пользователю ({})", chat_id, reason, last.text[:50])
+        self._store.mark_message(last.id)
+        return ChatState.HUMAN
 
     async def _leave(self, chat_id: str, entry, reason: str) -> str:
         """Выйти из открытого чата (отказ). Возвращает LEFT или RETRY при сбое."""

@@ -19,7 +19,6 @@ from .site.hh_fetch import BrowserFetcher
 from .store import Store
 from .tasks import ActionGuard, ChatResponder, ListingHunter, PoolEnricher
 from .tasks.notifier import OutcomeNotifier
-from .tasks.positive import PositiveClassifier
 
 
 def captcha_target(settings: Settings, bundle: SiteBundle) -> str:
@@ -69,7 +68,6 @@ async def _build(
     notifier = OutcomeNotifier(
         transport,
         store,
-        PositiveClassifier(brain),
         settings.profile_name,
         data_dir=settings.db_path.parent,
         resume_url=bundle.resume_url,
@@ -140,6 +138,14 @@ async def run_cleanup(settings: Settings, bundle: SiteBundle, dry_run: bool = Fa
 
 # Короткая пауза между проходами откликов, когда прошлый дал новые отклики (не долбим подряд).
 _LISTINGS_GAP_S = 1
+
+
+def _human_gap(seconds: int) -> str:
+    """Пауза словами для лога/виджета: 1800 -> «30м», 95 -> «1м35с», 40 -> «40с»."""
+    if seconds < 60:
+        return f"{seconds}с"
+    m, s = divmod(int(seconds), 60)
+    return f"{m}м" if s == 0 else f"{m}м{s:02d}с"
 
 
 def _install_pause_gate() -> PauseGate:
@@ -321,7 +327,12 @@ async def run_forever(settings: Settings, bundle: SiteBundle, *, phase: str) -> 
                         # виджет увидит завершение процесса и поведёт ход дальше.
                         logger.info("Чат разобран — отвечать нечего, завершаю фазу чата.")
                         return
-                    await asyncio.sleep(bundle.site.chat_poll_seconds)
+                    gap = bundle.site.chat_poll_seconds
+                    logger.info(
+                        "😴 Проход чата закончен (обработано {}). Сплю {} до следующего.",
+                        acted, _human_gap(gap),
+                    )
+                    await asyncio.sleep(gap)
             else:  # apply
                 logger.info(
                     "Автопилот запущен: отклики из очереди скана. dry_run={}",
@@ -340,6 +351,11 @@ async def run_forever(settings: Settings, bundle: SiteBundle, *, phase: str) -> 
                         logger.info("Пул пуст — завершаю фазу откликов.")
                         return
                     gap = _LISTINGS_GAP_S if handled else bundle.site.listings_poll_seconds
+                    if gap > _LISTINGS_GAP_S:
+                        logger.info(
+                            "😴 Новых откликов в проходе нет. Сплю {} до следующего.",
+                            _human_gap(gap),
+                        )
                     await asyncio.sleep(gap)
         finally:
             store.close()

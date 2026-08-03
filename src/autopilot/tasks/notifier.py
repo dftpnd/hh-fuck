@@ -1,6 +1,10 @@
-"""Политика TG-уведомлений о позитивных исходах чата: решает ЧТО и КОГДА слать,
-дедупит и форматирует. Транспорт (TelegramNotifier) и классификатор позитива —
-снаружи (DI). Уведомление — чистый side-effect: маршрутизацию чата не меняет.
+"""Политика TG-уведомлений: решает ЧТО и КОГДА слать, дедупит и форматирует.
+Транспорт (TelegramNotifier) — снаружи (DI). Уведомление — чистый side-effect:
+маршрутизацию чата не меняет.
+
+Кого звать, решает не этот модуль: пинг шлётся, только когда триаж сказал, что
+нужен сам пользователь (или назначено собеседование). Здесь — лишь тумблер,
+дедуп по (чат, событие) и текст сообщения.
 """
 from __future__ import annotations
 
@@ -21,11 +25,10 @@ _QUOTE_MAX = 3500
 
 
 class OutcomeNotifier:
-    def __init__(self, transport, store: Store, classifier, profile_name: str,
+    def __init__(self, transport, store: Store, profile_name: str,
                  data_dir: Path, resume_url: str = "") -> None:
         self._tx = transport
         self._store = store
-        self._classifier = classifier
         self._profile = profile_name
         self._data_dir = data_dir
         self._resume_url = (resume_url or "").strip()
@@ -39,7 +42,8 @@ class OutcomeNotifier:
         await self._emit("interview", "Собеседование назначено", entry, last)
 
     async def consider_message(self, entry, last) -> None:
-        """Последнее сообщение работодателя: контакты → пинг; иначе LLM-позитив → пинг."""
+        """Сообщение, которое сами не отвечаем: нужен пользователь. Контакты в тексте
+        показываем отдельным заголовком — по нему сразу видно, что делать."""
         if not self._tx.enabled:
             return
         if not notifications_enabled(self._data_dir):
@@ -47,8 +51,7 @@ class OutcomeNotifier:
         if chat_rules.has_contacts(last.text):
             await self._emit("contacts", "Оставлены контакты", entry, last)
             return
-        if self._classifier.is_positive(last.text):
-            await self._emit("positive", "Позитивный ответ", entry, last)
+        await self._emit("attention", "Нужен твой ответ", entry, last)
 
     async def _emit(self, event: str, title: str, entry, last) -> None:
         """Отправить пинг с дедупом по (чат, событие). Метим только при успехе."""

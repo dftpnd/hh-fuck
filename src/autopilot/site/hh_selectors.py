@@ -21,6 +21,16 @@ class Sel:
 
     # --- страница вакансии /vacancy/<id> ---
     vacancy_description = "[data-qa='vacancy-description']"
+    # Состояние отклика ВИДНО на самой вакансии — и это единственное безопасное место
+    # для проверки: переход на response_url у hh СРАЗУ создаёт пустой отклик.
+    # «Откликнуться» — отклика ещё нет; «Чат»/«Откликнуться повторно»/«Приложить
+    # сопроводительное» — отклик уже есть.
+    vacancy_apply_button = "[data-qa='vacancy-response-link-top']"
+    vacancy_responded = (
+        "[data-qa='vacancy-response-link-view-topic'], "
+        "[data-qa='vacancy-response-link-top-again'], "
+        "[data-qa='responded-success-attach-cover-letter']"
+    )
     # Дата публикации: у hh на этом блоке НЕТ стабильного data-qa (проверено на живой
     # странице — просто <div>Вакансия опубликована <span>6 июля 2026</span> в Москве</div>).
     # Поэтому находим блок по тексту-якорю и парсим дату из него (parse_publication_date).
@@ -41,8 +51,12 @@ class Sel:
         "textarea[data-qa*='letter'], "
         "textarea[name='letter']"
     )
-    letter_submit = "[data-qa='vacancy-response-submit-popup']"
-    response_chat_link = "[data-qa='open-vacancy-chat']"
+    # Две вёрстки кнопки отправки: обычная форма отклика и форма «дописать письмо к
+    # уже созданному отклику» (vacancy-response-letter-submit).
+    letter_submit = (
+        "[data-qa='vacancy-response-submit-popup'], "
+        "[data-qa='vacancy-response-letter-submit']"
+    )
     relocation_confirm = "[data-qa='relocation-warning-confirm']"
 
     # Вопросы работодателя: блок, текст вопроса, варианты (радио) — label[data-qa='cell'].

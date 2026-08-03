@@ -450,18 +450,20 @@ class ListingHunter:
         return [t[:7] for t in ranked]
 
     async def _handle_one(self, listing: Listing) -> bool:
-        # Открываем вакансию в новой вкладке и читаем полное описание.
+        # Шаги пишем в INFO (не DEBUG): между ними по 10-60с браузера и LLM, и без
+        # этих строк в статусе виджета висит прошлая вакансия — выглядит как зависон.
+        # Открываем вакансию в новой вкладке: полное описание + проверки состояния
+        # («уже откликались», прогноз отказа) — они вылетают отсюда, со страницы
+        # вакансии, потому что открытие формы отклика у hh УЖЕ создаёт отклик.
+        logger.info("📄 Открываю вакансию: {}", listing.title)
         details = await self._adapter.read_listing_details(listing)
         jd = details or listing.body
-
-        # Форма отклика открывается ДО генерации письма: «уже откликались» /
-        # «пригласили» / вопросы / лимит вылетают отсюда, не тратя вызов LLM.
-        await self._adapter.open_response(listing)
 
         # Откликаемся на всё, что прошло поиск (URL) и ключевые слова — без
         # LLM-оценки релевантности. Отсев мусора — через exclude_keywords.
 
         # Черновик письма ПОД полное описание вакансии.
+        logger.info("💭 Пишу письмо (LLM): {}", listing.title)
         draft = self._brain.complete(
             system=self._prompts.listing_system,
             user=(
@@ -472,12 +474,18 @@ class ListingHunter:
         )
         # Второй проход: ревьюер ужимает до пары предложений в живом стиле и
         # дописывает контакты.
+        logger.info("✂ Правлю письмо (LLM): {}", listing.title)
         letter = self._reviewer.refine(draft, listing.title)
         approved = await self._guard.allow(
             kind="отклик на объявление", context=listing.title, proposed=letter
         )
         if not approved:
             return False  # dry-run или отклонено — не отправляем, из очереди не убираем
+
+        # Точка невозврата: сам переход на форму hh засчитывает как отклик. Идём сюда
+        # только с готовым письмом — иначе работодатель получит пустой отклик.
+        logger.info("📝 Открываю форму отклика: {}", listing.title)
+        await self._adapter.open_response(listing)
 
         # callback для вопросов работодателя: свободный текст -> короткий ответ,
         # варианты -> выбор одного из них. Контекст — описание вакансии.
@@ -486,6 +494,7 @@ class ListingHunter:
                 return self._answerer.choose(question, options, jd)
             return self._answerer.answer(question, jd)
 
+        logger.info("📨 Отправляю отклик: {}", listing.title)
         await self._adapter.submit_response(listing, letter, answer_question)
         self._store.record_application(
             self._profile, listing.id, listing.title, listing.url, "applied", letter
