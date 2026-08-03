@@ -259,6 +259,39 @@ async def run_enrich(settings: Settings, bundle: SiteBundle) -> None:
             store.close()
 
 
+async def run_fill_form(settings: Settings, bundle: SiteBundle, url: str, submit: bool) -> None:
+    """Разовый прогон агента по форме — для отладки на живых сайтах без ожидания письма."""
+    from .site.webform import fill_web_form
+
+    brain = QwenBrain(settings)
+    facts = bundle.form_facts or ""
+
+    def answer(question: str, options: list[str], kind: str) -> str:
+        if kind == "choice" and options:
+            return brain.complete(
+                system=bundle.prompts.chat_system,
+                user=(f"Поле-выбор в анкете: «{question}».\n"
+                      f"Варианты: {' | '.join(options)}\n"
+                      f"Данные кандидата: {facts}\n"
+                      "Верни РОВНО текст одного подходящего варианта, без пояснений."),
+            )
+        return brain.complete(
+            system=bundle.prompts.chat_system,
+            user=(f"Заполни ОДНО поле анкеты. Вопрос: «{question}».\n"
+                  f"Данные кандидата: {facts}\n"
+                  "Верни ТОЛЬКО значение поля, без пояснений."),
+        )
+
+    async with BrowserSession(
+        settings.browser_profile_dir, settings.headless, settings.browser_slow_mo_ms
+    ) as session:
+        res = await fill_web_form(
+            session.context, url, answer, submit, settings.cv_path, brain=brain,
+            shot_dir=settings.db_path.parent / "forms", tag="cli",
+        )
+    logger.info("Результат: {}", res)
+
+
 def reply_to_hr(settings: Settings, bundle: SiteBundle, hr_text: str) -> str:
     """Черновик ответа рекрутёру: LLM (DeepSeek) отвечает от лица профиля на присланный
     текст HR. Системный промпт — hr_reply (человеческий тон, подстройка под рекрутёра);

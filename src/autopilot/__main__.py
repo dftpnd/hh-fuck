@@ -15,6 +15,8 @@
                       (счётчики за ход/всё время, новые вакансии по группам, топ, лимит).
                       Только SQL по autopilot.db, без браузера и без torch — для виджета.
   autopilot cleanup — выйти из чатов с отказом и старше 2 недель (--dry: только показать).
+  autopilot fill-form --url <ссылка> [--no-submit] — разовый прогон агента по форме
+                      работодателя без ожидания письма (для живой отладки).
 
   Фазы (чат / скан / отклики) запускаются по отдельности (вручную/кнопками виджета):
   один браузер-профиль → один процесс, одно окно. Совмещённого режима нет. Скан
@@ -95,7 +97,10 @@ def main() -> None:
     parser = argparse.ArgumentParser(prog="autopilot")
     parser.add_argument(
         "command",
-        choices=["login", "login-google", "once", "run", "summary", "cleanup", "reply-hr"],
+        choices=[
+            "login", "login-google", "once", "run", "summary", "cleanup", "reply-hr",
+            "fill-form",
+        ],
         help="что делать",
     )
     parser.add_argument("--log-level", default="INFO")
@@ -122,6 +127,11 @@ def main() -> None:
     parser.add_argument(
         "--group", default=None,
         help="run --scan: имя группы поиска (без него — сканируются все группы)",
+    )
+    parser.add_argument("--url", default="", help="ссылка на форму для команды fill-form")
+    parser.add_argument(
+        "--no-submit", action="store_true",
+        help="fill-form: заполнить, но не нажимать отправку",
     )
     parser.add_argument(
         "--since", default=None,
@@ -159,6 +169,13 @@ def main() -> None:
             print("пустой ввод: нет текста HR в stdin", file=sys.stderr)
             raise SystemExit(2)
         print(reply_to_hr(settings, bundle, hr_text))
+        return
+    if args.command == "fill-form":
+        if not args.url:
+            print("нужен --url со ссылкой на форму", file=sys.stderr)
+            raise SystemExit(2)
+        from .orchestrator import run_fill_form
+        asyncio.run(run_fill_form(settings, bundle, args.url, submit=not args.no_submit))
         return
     if args.command == "once":
         from .orchestrator import run_once
