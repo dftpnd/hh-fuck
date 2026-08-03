@@ -2,7 +2,16 @@
 
 Не HTML, а плоский список видимых полей и кнопок с подписями — так вход в LLM
 остаётся в пределах нескольких тысяч токенов даже на жирной странице. Индекс `ref`
-действителен ровно один шаг: массив пересобирается на каждом снимке.
+действителен ровно один шаг: массив пересобирается на каждом снимке, а старые
+метки `data-af-ref` стираются со ВСЕЙ страницы перед сбором — иначе спрятанный
+(display:none, но живой в DOM) элемент с прошлого шага столкнётся по номеру с
+новым, и локатор в actions.apply поймает два узла вместо одного.
+
+Про ссылки: у `<a>` поле `href` — адрес перехода, у остальных элементов оно
+пустое. Решение «уводит ли клик на чужой хост» считается прямо в странице
+(`foreign`), по ЖИВОМУ location, а не по зафиксированному в начале прогона
+origin: иначе редирект на сторонний ATS (Greenhouse/Lever) навсегда запрещал бы
+любую кнопку настоящей формы.
 """
 from __future__ import annotations
 
@@ -10,17 +19,33 @@ MAX_ELEMENTS = 60
 MAX_LABEL = 120
 
 COLLECT_JS = r"""()=>{
+  for(const el of document.querySelectorAll('[data-af-ref]')) el.removeAttribute('data-af-ref');
+  const MAXL=120;
   const vis=(el)=>{ const r=el.getBoundingClientRect();
     const s=getComputedStyle(el);
     return r.width>0 && r.height>0 && s.visibility!=='hidden' && s.display!=='none'; };
+  const near=(el)=>{
+    let node=el, hops=0;
+    while(node && hops<3){
+      let sib=node.previousElementSibling;
+      while(sib){ const t=(sib.innerText||'').trim();
+        if(t && t.length<=MAXL) return t; sib=sib.previousElementSibling; }
+      node=node.parentElement; hops++;
+    }
+    return '';
+  };
+  const ownText=(p)=>[...p.childNodes].filter(n=>n.nodeType===3)
+    .map(n=>(n.textContent||'').trim()).filter(Boolean).join(' ').trim();
   const label=(el)=>{
     if(el.id){ const l=document.querySelector(`label[for="${CSS.escape(el.id)}"]`);
       if(l && l.innerText.trim()) return l.innerText.trim(); }
     const aria=el.getAttribute('aria-label'); if(aria) return aria.trim();
     const ph=el.getAttribute('placeholder'); if(ph) return ph.trim();
     const own=(el.innerText||'').trim(); if(own) return own;
+    const before=near(el); if(before) return before;
     let p=el.parentElement, hops=0;
-    while(p && hops<3){ const t=(p.innerText||'').trim(); if(t) return t; p=p.parentElement; hops++; }
+    while(p && hops<3){ const t=ownText(p); if(t && t.length<=MAXL) return t;
+      p=p.parentElement; hops++; }
     return (el.getAttribute('name')||'').trim();
   };
   const kindOf=(el)=>{
@@ -32,9 +57,17 @@ COLLECT_JS = r"""()=>{
     if(tag==='button' || role==='button' || t==='submit' || t==='button' || t==='reset') return 'button';
     if(tag==='a') return 'button';
     if(t==='file') return 'file';
+    if(t==='password') return 'password';
     if(t==='checkbox' || role==='checkbox') return 'checkbox';
     if(t==='radio' || role==='radio') return 'choice';
     return 'text';
+  };
+  const foreign=(el)=>{
+    if(el.tagName.toLowerCase()!=='a') return false;
+    try{ const u=new URL(el.href||'', location.href);
+      if(u.protocol!=='http:' && u.protocol!=='https:') return false;
+      return u.host!==location.host; }
+    catch(e){ return false; }
   };
   const sel="input,textarea,select,button,a,[role=button],[role=checkbox],[role=radio]";
   const out=[];
@@ -48,7 +81,8 @@ COLLECT_JS = r"""()=>{
     out.push({ref: out.length, kind: kind, label: label(el), options: options,
               required: !!el.required || el.getAttribute('aria-required')==='true',
               value: (el.value||'').toString().slice(0,80),
-              origin: el.tagName.toLowerCase()==='a' ? (el.href||'') : location.origin});
+              href: el.tagName.toLowerCase()==='a' ? (el.href||'') : '',
+              foreign: foreign(el)});
   }
   return out;
 }"""

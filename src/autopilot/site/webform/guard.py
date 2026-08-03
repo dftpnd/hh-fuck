@@ -20,8 +20,6 @@ dry-run режутся ВСЕ не-GET document/xhr/fetch, чужие в том 
 """
 from __future__ import annotations
 
-from urllib.parse import urlparse
-
 from loguru import logger
 
 INIT_SCRIPT = (
@@ -32,14 +30,6 @@ INIT_SCRIPT = (
 )
 
 _BLOCKED_RESOURCE_TYPES = ("document", "xhr", "fetch")
-
-
-def origin_of(url: str) -> str:
-    """scheme://host без пути. Пустая строка — если url не абсолютный."""
-    parsed = urlparse(url or "")
-    if not parsed.scheme or not parsed.netloc:
-        return ""
-    return f"{parsed.scheme}://{parsed.netloc}"
 
 
 def should_block_submission(method: str, resource_type: str) -> bool:

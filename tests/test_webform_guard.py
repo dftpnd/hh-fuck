@@ -1,7 +1,7 @@
 import asyncio
 
 from autopilot.site.webform import guard
-from autopilot.site.webform.guard import origin_of, should_block_submission
+from autopilot.site.webform.guard import should_block_submission
 
 
 class FakeRequest:
@@ -63,15 +63,6 @@ def test_allows_get_xhr():
 def test_allows_static_assets_even_on_post():
     assert not should_block_submission("POST", "image")
     assert not should_block_submission("GET", "stylesheet")
-
-
-def test_origin_of_extracts_scheme_and_host():
-    assert origin_of("https://jobs.example.com/apply?x=1#frag") == "https://jobs.example.com"
-
-
-def test_origin_of_empty_for_garbage():
-    assert origin_of("") == ""
-    assert origin_of("not a url") == ""
 
 
 def test_install_adds_init_script_and_route():

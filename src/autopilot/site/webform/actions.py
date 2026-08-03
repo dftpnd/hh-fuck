@@ -7,7 +7,6 @@ from __future__ import annotations
 
 import json
 import re
-from urllib.parse import urlparse
 
 from loguru import logger
 
@@ -33,7 +32,7 @@ def parse_action(raw: str) -> dict | None:
         ref = int(data.get("ref", -1))
     except (ValueError, TypeError):
         ref = -1
-    return {"action": action, "ref": ref, "value": str(data.get("value") or "")}
+    return {"action": action, "ref": ref}
 
 
 def _by_ref(elements: list[dict], ref: int) -> dict | None:
@@ -43,8 +42,12 @@ def _by_ref(elements: list[dict], ref: int) -> dict | None:
     return None
 
 
-def validate(action: dict, elements: list[dict], origin: str, cv_path=None) -> str:
-    """Пустая строка — действие исполнимо; иначе причина отказа (в лог и в промпт)."""
+def validate(action: dict, elements: list[dict], cv_path=None) -> str:
+    """Пустая строка — действие исполнимо; иначе причина отказа (в лог и в промпт).
+
+    Уход на чужой хост ловится флагом `foreign` из снимка: он посчитан в самой
+    странице против ЖИВОГО location, поэтому редирект на сторонний ATS не делает
+    всю форму «чужой» (в отличие от сверки с origin стартового URL)."""
     action_type = action["action"]
     if action_type == "done":
         return ""
@@ -64,14 +67,49 @@ def validate(action: dict, elements: list[dict], origin: str, cv_path=None) -> s
         return f"click требует button, а элемент имеет kind={el_kind}"
     if action_type == "upload" and not cv_path:
         return "нет файла для загрузки (cv_path не задан)"
-    if action_type == "click":
-        target = el.get("origin") or origin
-        if target.startswith("http"):
-            target_netloc = urlparse(target).netloc
-            origin_netloc = urlparse(origin).netloc
-            if target_netloc != origin_netloc:
-                return f"клик уводит на чужой origin: {target}"
+    if action_type == "click" and el.get("foreign"):
+        return f"клик уводит на чужой домен: {el.get('href') or ''}"
     return ""
+
+
+def _normalize(text: str) -> str:
+    return re.sub(r"[\s\u00a0]+", " ", (text or "").strip().strip(".,;:!?«»\"'")).lower()
+
+
+def match_option(value: str, options: list[str]) -> str:
+    """Подпись варианта из options, соответствующая ответу LLM. Пустая строка — не нашлось.
+
+    Playwright требует ТОЧНОЙ подписи; LLM легко добавит точку в конце или сменит
+    регистр, и строгий select_option висит до таймаута и роняет весь прогон."""
+    if not options:
+        return value
+    if value in options:
+        return value
+    norm = _normalize(value)
+    if not norm:
+        return ""
+    for option in options:
+        if _normalize(option) == norm:
+            return option
+    for option in options:
+        opt = _normalize(option)
+        if opt and (opt in norm or norm in opt):
+            return option
+    return ""
+
+
+async def _select(handle, el: dict, value: str) -> None:
+    """Выбрать вариант в select. Нет совпадения — поле не трогаем: пусть шаг
+    останется отказом, а не исключением, роняющим прогон."""
+    label = match_option(value, el.get("options") or [])
+    if not label:
+        logger.warning(
+            "webform: вариант «{}» не найден среди {} — поле «{}» пропущено",
+            value[:60], el.get("options") or [], el["label"][:40],
+        )
+        return
+    await handle.select_option(label=label)
+    logger.info("webform: выбор «{}» ← {}", el["label"][:40], label[:60])
 
 
 async def apply(page, action: dict, elements: list[dict], answer, cv_path=None) -> None:
@@ -86,12 +124,14 @@ async def apply(page, action: dict, elements: list[dict], answer, cv_path=None) 
         await handle.fill(value)
         logger.info("webform: поле «{}» ← {}", el["label"][:40], value[:60])
     elif kind == "choose":
-        value = answer(el["label"], el.get("options") or [], "choice")
         if el["kind"] == "select":
-            await handle.select_option(label=value)
+            value = answer(el["label"], el.get("options") or [], "choice")
+            await _select(handle, el, value)
         else:
+            # Радио: вариант уже выбран самим ref — спрашивать LLM нечего,
+            # её ответ всё равно некуда применить (check() без значения).
             await handle.check()
-        logger.info("webform: выбор «{}» ← {}", el["label"][:40], value[:60])
+            logger.info("webform: выбрал вариант «{}»", el["label"][:40])
     elif kind == "check":
         await handle.check()
         logger.info("webform: отметил «{}»", el["label"][:40])
