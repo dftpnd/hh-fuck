@@ -32,10 +32,9 @@ def _looks_like_submit(el: dict) -> bool:
 
 
 class FormAgent:
-    def __init__(self, brain, answer, submit: bool, origin: str, cv_path=None,
+    def __init__(self, brain, submit: bool, origin: str, cv_path=None,
                  max_steps: int = MAX_STEPS) -> None:
         self._brain = brain
-        self._answer = answer
         self._submit = submit
         self._origin = origin
         self._cv_path = cv_path
@@ -59,6 +58,7 @@ class FormAgent:
                     return self._result("stuck", filled, "агент не смог выбрать действие", step)
                 hint = "Предыдущий ответ не был JSON. Верни ровно один JSON-объект."
                 continue
+            misfires = 0
             if action["action"] == "done":
                 status = "submitted" if submitted else ("filled" if filled else "stuck")
                 reason = "" if status != "stuck" else "агент закончил, ничего не заполнив"

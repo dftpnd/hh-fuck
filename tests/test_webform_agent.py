@@ -38,8 +38,7 @@ class FakePage:
 
 
 def _agent(brain, submit=True, **kw):
-    return FormAgent(brain, answer=lambda q, o, k: "Максим", submit=submit,
-                     origin="https://ok.test", **kw)
+    return FormAgent(brain, submit=submit, origin="https://ok.test", **kw)
 
 
 def test_fills_then_submits():
@@ -83,6 +82,14 @@ def test_garbage_then_valid_continues():
     page = FakePage()
     brain = FakeBrain(["мусор", '{"action":"fill","ref":0}', '{"action":"click","ref":1}',
                        '{"action":"done","ref":-1}'])
+    res = asyncio.run(_agent(brain).run(page.snap, page.act))
+    assert res["status"] == "submitted"
+
+
+def test_nonconsecutive_garbage_does_not_abort():
+    page = FakePage()
+    brain = FakeBrain(["мусор", '{"action":"fill","ref":0}', "снова мусор",
+                       '{"action":"click","ref":1}', '{"action":"done","ref":-1}'])
     res = asyncio.run(_agent(brain).run(page.snap, page.act))
     assert res["status"] == "submitted"
 
