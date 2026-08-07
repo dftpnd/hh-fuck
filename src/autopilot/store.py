@@ -365,6 +365,12 @@ class Store:
         row = cur.fetchone()
         return row[0] if row else None
 
+    def chat_state(self, chat_id: str) -> str | None:
+        """Наш последний статус чата (None, если чат ещё не обрабатывали)."""
+        cur = self._conn.execute("SELECT state FROM chats WHERE chat_id = ?", (chat_id,))
+        row = cur.fetchone()
+        return row[0] if row else None
+
     def set_chat_state(
         self, chat_id: str, state: str, fingerprint: str,
         employer: str = "", title: str = "",

@@ -78,11 +78,24 @@ def vacancy_id(url: str) -> str:
     return m.group(1) if m else url
 
 
+# Дни недели в ячейке списка чатов (нумерация как в date.weekday(): понедельник = 0).
+_RU_WEEKDAYS = {"пн": 0, "вт": 1, "ср": 2, "чт": 3, "пт": 4, "сб": 5, "вс": 6}
+
+
 def age_days(when: str, today: date) -> int:
-    """Возраст ячейки по тексту времени из списка: «17:48»→0, «24.06»/«24.06.25»→дни."""
+    """Возраст ячейки по тексту времени из списка: «17:48»→0, «вчера»→1,
+    день недели («вт») → 2–7 дней назад, «24.06»/«24.06.25»→дни."""
     when = (when or "").strip()
     if not when or ":" in when:  # «HH:MM» = сегодня
         return 0
+    low = when.lower()
+    if low == "вчера":
+        return 1
+    weekday = _RU_WEEKDAYS.get(low)
+    if weekday is not None:
+        # hh пишет день недели для последней недели; сегодняшний день недели в ячейке
+        # означает ровно неделю назад (сегодня было бы «HH:MM»).
+        return (today.weekday() - weekday) % 7 or 7
     parts = when.split(".")
     try:
         d, m = int(parts[0]), int(parts[1])

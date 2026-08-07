@@ -22,6 +22,8 @@ from ..store import Store
 from . import chat_rules
 from .chat_cleanup import ChatCleaner
 from .chat_dialog import DialogResponder
+from .chat_reminder import StaleChatReminder
+from .chat_state import ChatState  # noqa: F401 — реэкспорт: импортируется как tasks.chat.ChatState
 from .chat_forms import FormHandler
 from .guard import ActionGuard
 from .rejection import RejectionClassifier
@@ -31,20 +33,6 @@ from .triage import ANSWERABLE, NEEDS_USER, MessageTriage
 _MAX_RECENT_CHATS = 100
 # Предохранитель на число шагов прокрутки списка за проход.
 _MAX_SCROLL_STEPS = 200
-
-
-class ChatState:
-    """Итог обработки чата. Хранится в БД строкой, агрегируется в chat_states() для лога."""
-
-    IDLE = "idle"                # ждём хода работодателя / делать нечего
-    ANSWERED = "answered"        # ответили боту-ассистенту
-    LEFT = "left"                # вышли из чата (отказ)
-    INTERVIEW = "interview"      # назначено собеседование — не вмешиваемся
-    HUMAN = "human"              # нужен сам пользователь — отдали в TG
-    FINAL = "final"              # бот завершил опрос
-    FORM_DONE = "form_done"      # анкета заполнена/отправлена
-    FORM_MANUAL = "form_manual"  # анкета заполнена, доделать вручную
-    RETRY = "retry"              # временный сбой — НЕ кэшируем отпечаток, переоткроем
 
 
 # «Что-то сделали» — для счётчика «обработано N» в логе прохода.
@@ -84,6 +72,10 @@ class ChatResponder:
             notifier=notifier, shot_dir=shot_dir,
         )
         self._cleaner = ChatCleaner(adapter)
+        # Напоминалка о зависших чатах: только если есть куда слать.
+        self._reminder = (
+            StaleChatReminder(adapter, store, notifier) if notifier is not None else None
+        )
 
     async def cleanup_stale(self, dry_run: bool = False) -> list:
         return await self._cleaner.cleanup_stale(dry_run)
@@ -119,6 +111,16 @@ class ChatResponder:
         seen2, acted2, skipped2 = await self._sweep(skip_old=True, use_fingerprint=True)
         logger.info("Чат [все ≤2д]: просмотрено {}, обработано {}, без изменений {}",
                     seen2, acted2, skipped2)
+
+        # Проход 3: напоминания о диалогах, которые ждут ПОЛЬЗОВАТЕЛЯ уже несколько дней.
+        # Чаты не открываются, LLM не тратится, в счётчик «обработано» НЕ идёт — иначе
+        # фаза чата не завершится (её условие выхода — acted == 0).
+        if self._reminder is not None:
+            try:
+                await self._reminder.run()
+            except Exception:  # noqa: BLE001 — напоминалка не должна ронять проход
+                logger.exception("Ошибка в проходе напоминаний")
+
         logger.info("Статусы БД: {}", self._store.chat_states())
         return acted1 + acted2
 

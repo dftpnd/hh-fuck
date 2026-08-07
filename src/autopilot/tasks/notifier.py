@@ -19,6 +19,9 @@ from . import chat_rules
 # Deep-link на конкретный диалог. Если hh не открывает чат по id — сменить здесь
 # на "https://hh.ru/chat" (список диалогов).
 _CHAT_URL = "https://hh.ru/chat/{id}"
+# Окно повтора напоминания о зависшем чате (дни). Номер окна входит в ключ дедупа,
+# поэтому напоминание само пере-взводится раз в столько дней.
+REMIND_WINDOW_DAYS = 2
 # Цитата шлётся ЦЕЛИКОМ (обрезка мешала читать длинные ответы работодателя);
 # потолок — только чтобы не упереться в лимит сообщения Telegram (4096).
 _QUOTE_MAX = 3500
@@ -53,6 +56,28 @@ class OutcomeNotifier:
             return
         await self._emit("attention", "Нужен твой ответ", entry, last)
 
+    async def consider_stale(self, entry, days: int) -> bool:
+        """Диалог ждёт ответа пользователя уже `days` дней. Повторяется раз в окно
+        REMIND_WINDOW_DAYS: событие несёт номер окна, поэтому дедуп сам пере-взводится.
+        Возвращает True, если напоминание ушло."""
+        if not self._tx.enabled or not notifications_enabled(self._data_dir):
+            return False
+        body = self._stale_body(entry, days)
+        return await self._deliver(f"stale:{days // REMIND_WINDOW_DAYS}", entry,
+                                   lambda: self._tx.send(body))
+
+    def _stale_body(self, entry, days: int) -> str:
+        lines = [
+            f"⏳ [{self._profile}] Висит без ответа {days} дн.",
+            f"Работодатель: {entry.employer or '—'}",
+            f"Вакансия: {entry.title or '—'}",
+        ]
+        preview = (entry.status or "").strip()
+        if preview:
+            lines.append(f"«{preview[:_QUOTE_MAX]}»")
+        lines.append(f"→ {_CHAT_URL.format(id=entry.id)}")
+        return "\n".join(lines)
+
     async def notify_form_submitted(self, entry, form_url: str, filled: int) -> None:
         """Форма реально отправлена — короткий пинг пользователю."""
         if not self._tx.enabled or not notifications_enabled(self._data_dir):
@@ -83,21 +108,24 @@ class OutcomeNotifier:
     async def _emit_text(self, event: str, entry, body: str) -> None:
         await self._deliver(event, entry, lambda: self._tx.send(body))
 
-    async def _deliver(self, event: str, entry, send) -> None:
+    async def _deliver(self, event: str, entry, send) -> bool:
         """Общий сценарий доставки: дедуп по (чат, событие) → отправка → отметка →
-        лог. `send` — корутина-фабрика без аргументов, делающая сам вызов транспорта."""
+        лог. `send` — корутина-фабрика без аргументов, делающая сам вызов транспорта.
+        Возвращает True, только если сообщение реально ушло."""
         key = f"notify:{event}:{entry.id}"
         try:
             if self._store.message_seen(key):
-                return
+                return False
             message_id = await send()
             if message_id:
                 self._store.mark_message(key)
                 self._store.record_notify_target(message_id, self._profile, entry.id)
                 logger.info("🔔 Уведомление ({}) отправлено: {}", event,
                             entry.employer or entry.id)
+                return True
         except Exception:  # noqa: BLE001 — уведомление не должно ронять проход по чату
             logger.exception("Ошибка отправки уведомления {}", key)
+        return False
 
     def _form_body(self, title: str, entry, form_url: str, tail: str) -> str:
         lines = [

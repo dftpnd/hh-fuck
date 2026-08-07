@@ -20,6 +20,7 @@ def _responder(sweeps):
     r = ChatResponder.__new__(ChatResponder)
     r._adapter = _StubAdapter()
     r._store = type("S", (), {"chat_states": lambda self: {}})()
+    r._reminder = None  # напоминалка о зависших чатах здесь не проверяется
     it = iter(sweeps)
 
     async def fake_sweep(*, skip_old, use_fingerprint):
