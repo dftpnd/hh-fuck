@@ -12,6 +12,9 @@ from loguru import logger
 from playwright.async_api import BrowserContext, Page, async_playwright
 
 
+WINDOW_CLASS = "autopilot-browser"
+
+
 class BrowserSession:
     def __init__(
         self, profile_dir: Path, headless: bool, slow_mo_ms: int = 0
@@ -40,8 +43,10 @@ class BrowserSession:
             viewport=None,
             args=[
                 "--disable-blink-features=AutomationControlled",
-                # главное окно (поиск вакансий) — слева
-                "--window-position=0,0",
+                # Отдельный класс окна: под Wayland --window-position не работает,
+                # позицию/размер запоминает KWin-правило по этому классу
+                # (scripts/install-kwin-browser-rule.sh).
+                f"--class={WINDOW_CLASS}",
                 "--window-size=1280,980",
             ],
         )
