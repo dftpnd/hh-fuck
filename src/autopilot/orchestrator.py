@@ -192,11 +192,18 @@ async def run_scan(
     ) as session:
         _chat, listings, store = await _build(session, settings, bundle, pause_gate=gate)
         try:
+            marked = False
             for group in targets:
                 await gate.wait_if_paused()  # не начинать группу, стоя на паузе
                 logger.info("Скан группы «{}» запущен.", group.name)
                 await listings.scan_group(group)
-                store.mark_scan_run(settings.profile_name)
+                # Отметка — ОДНА на прогон, а не на группу: суточный бюджет сканов
+                # (SCANS_PER_DAY в виджете) считает прогоны, и профиль на четыре
+                # группы иначе выжигал его за полторы минуты одним проходом. Ставим
+                # после первой же группы, чтобы оборванный скан тоже был засчитан.
+                if not marked:
+                    store.mark_scan_run(settings.profile_name)
+                    marked = True
         finally:
             store.close()
 

@@ -441,6 +441,15 @@ class ListingHunter:
             for s, r in zip(scores, rows)
             if float(s) >= self._min_sim
         ]
+        cut = len(rows) - len(ranked)
+        if cut:
+            # Лучший score — ДО отсева: если он сам ниже порога, значит порог задран
+            # выше потолка шкалы этого резюме, и пул не «кончился», а выкошен. Без
+            # этой строки отсев был единственным молчаливым фильтром из четырёх.
+            logger.info(
+                "Ниже порога {:.2f} (пропускаю): {} из {} вакансий (лучший score={:.3f}).",
+                self._min_sim, cut, len(rows), float(max(scores)),
+            )
         if self._order == "fresh":
             # Сначала самые свежие по дате публикации, score — вторичный тай-брейк.
             ranked.sort(key=lambda t: (t[7], round(t[0] / _TIE_BUCKET)), reverse=True)

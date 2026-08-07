@@ -12,7 +12,7 @@ def _bundle(names):
     return SimpleNamespace(site=site)
 
 
-def test_run_scan_marks_run_per_group(tmp_path):
+def test_run_scan_marks_one_run_for_all_groups(tmp_path):
     store = Store(tmp_path / "t.db")
     settings = SimpleNamespace(profile_name="back")
     bundle = _bundle(["Backend Go", "Rust"])
@@ -39,4 +39,7 @@ def test_run_scan_marks_run_per_group(tmp_path):
     assert store.last_scan_date("back") == \
         store._conn.execute("SELECT date('now','localtime')").fetchone()[0]
     assert listings.scan_group.await_count == 2
+    # Прогон скана — одна отметка, сколько бы групп он ни обошёл: иначе суточный
+    # бюджет сканов (SCANS_PER_DAY в виджете) выгорает за один проход по группам.
+    assert store.scans_today("back") == 1
     store.close()
