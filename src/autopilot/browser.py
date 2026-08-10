@@ -6,6 +6,7 @@ Persistent context хранит куки/логин на диске (data/browse
 """
 from __future__ import annotations
 
+import os
 from pathlib import Path
 
 from loguru import logger
@@ -41,6 +42,11 @@ class BrowserSession:
             # viewport=None: окно ведёт себя как обычное окно браузера (не фикс. вьюпорт),
             # чтобы окна поиска и чата можно было развести по экрану.
             viewport=None,
+            # locale= выше влияет только на страницу (Accept-Language,
+            # navigator.language). Язык интерфейса Chromium под Linux берётся
+            # из LANGUAGE/LC_ALL/LANG (--lang там не работает), а система у нас
+            # английская — поэтому русский UI задаём переменной окружения.
+            env={**os.environ, "LANGUAGE": "ru_RU:ru"},
             args=[
                 "--disable-blink-features=AutomationControlled",
                 # Отдельный класс окна: под Wayland --window-position не работает,
