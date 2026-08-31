@@ -88,10 +88,39 @@ COLLECT_JS = r"""()=>{
 }"""
 
 
+FIELD_KINDS = ("text", "choice", "select", "checkbox", "file")
+
+
+def has_fields(elements: list[dict]) -> bool:
+    """На снимке есть хоть одно поле для ввода (а не только кнопки и ссылки)."""
+    return any(el.get("kind") in FIELD_KINDS for el in elements)
+
+
+def _priority(elements: list[dict]) -> list[dict]:
+    """Порядок выживания при обрезке: поля → элементы фрейма с формой → остальное.
+
+    Карьерный лендинг даёт полсотни ссылок меню и футера ДО самой анкеты (она
+    часто ещё и в iframe). Слепая обрезка первых MAX_ELEMENTS оставляла агенту
+    одно меню: ни полей, ни кнопки отправки."""
+    form_frames = {el.get("frame") for el in elements if el.get("kind") in FIELD_KINDS}
+    tiers: list[list[dict]] = [[], [], []]
+    for el in elements:
+        if el.get("kind") in FIELD_KINDS:
+            tiers[0].append(el)
+        elif el.get("frame") in form_frames:
+            tiers[1].append(el)
+        else:
+            tiers[2].append(el)
+    return tiers[0] + tiers[1] + tiers[2]
+
+
 def trim(elements: list[dict]) -> list[dict]:
     """Обрезать сырой снимок до лимитов промпта: число элементов и длина подписи."""
+    picked = elements
+    if len(elements) > MAX_ELEMENTS:
+        picked = sorted(_priority(elements)[:MAX_ELEMENTS], key=lambda el: el["ref"])
     out = []
-    for el in elements[:MAX_ELEMENTS]:
+    for el in picked[:MAX_ELEMENTS]:
         item = dict(el)
         item["label"] = (item.get("label") or "")[:MAX_LABEL]
         out.append(item)

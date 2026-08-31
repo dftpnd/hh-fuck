@@ -16,12 +16,25 @@ from pathlib import Path
 
 
 @dataclass(slots=True)
+class PendingChat:
+    profile: str
+    chat_id: str
+    employer: str
+    title: str
+
+
+@dataclass(slots=True)
 class PendingReply:
     update_id: int
     profile: str
     chat_id: str
     text: str
     attempts: int
+
+
+# Состояния чата, при которых ход за человеком (значения tasks.chat_state.ChatState;
+# импортировать оттуда нельзя — пакет tasks сам тянет store).
+_NEEDS_USER_STATES = ("human", "form_manual")
 
 
 def _norm(text: str | None) -> str:
@@ -90,14 +103,22 @@ CREATE TABLE IF NOT EXISTS queue (
     employer     TEXT,
     enriched     INTEGER NOT NULL DEFAULT 0,
     unavailable  INTEGER NOT NULL DEFAULT 0,
+    title_fit    INTEGER,
+    title_why    TEXT,
+    attempts     INTEGER NOT NULL DEFAULT 0,
     found_at     TEXT DEFAULT (datetime('now','localtime')),
     PRIMARY KEY (profile, vacancy_id)
 );
+-- Пинги «нужен сам пользователь», отправленные в TG. answered_at — момент, когда
+-- вопрос закрыт: мой ответ ушёл из TG в чат или чат-проход увидел, что человек
+-- больше не нужен. Непогашенные строки — это список чатов, которые ждут меня
+-- (кнопка «Ответить» в виджете здоровья).
 CREATE TABLE IF NOT EXISTS notify_targets (
     tg_message_id INTEGER PRIMARY KEY,
     profile       TEXT NOT NULL,
     chat_id       TEXT NOT NULL,
-    created_at    TEXT DEFAULT (datetime('now','localtime'))
+    created_at    TEXT DEFAULT (datetime('now','localtime')),
+    answered_at   TEXT
 );
 CREATE TABLE IF NOT EXISTS pending_replies (
     update_id  INTEGER PRIMARY KEY,
@@ -121,6 +142,7 @@ CREATE TABLE IF NOT EXISTS profile_meta (
     profile      TEXT PRIMARY KEY,
     top_json     TEXT,
     ranked_count INTEGER NOT NULL DEFAULT 0,
+    unjudged_shortlist INTEGER NOT NULL DEFAULT 0,
     updated_at   TEXT DEFAULT (datetime('now','localtime'))
 );
 CREATE TABLE IF NOT EXISTS scan_runs (
@@ -236,6 +258,22 @@ class Store:
             self._conn.execute(
                 "ALTER TABLE queue ADD COLUMN unavailable INTEGER NOT NULL DEFAULT 0"
             )
+        # Балл заголовка от LLM-судьи (0-10) и его причина: эмбеддинг заголовок почти
+        # не видит, и чужие роли проходили по телу описания (см. tasks/title_fit).
+        # NULL — «не судили»: такая строка в отклик не идёт, её доберёт бэкфилл.
+        if "title_fit" not in q_cols:
+            self._conn.execute("ALTER TABLE queue ADD COLUMN title_fit INTEGER")
+        if "title_why" not in q_cols:
+            self._conn.execute("ALTER TABLE queue ADD COLUMN title_why TEXT")
+        # Счётчик безрезультатных заходов на вакансию: исходы вроде «полей на форме
+        # нет» терминальной записи не оставляют (это не вина вакансии), и без счётчика
+        # такая строка возвращалась в КАЖДЫЙ проход — живой случай: 25 заходов за сутки
+        # на одну и ту же. Успешный/терминальный исход пишет applications и снимает
+        # вопрос сам, а серия пустых заходов снимает вакансию из пула.
+        if "attempts" not in q_cols:
+            self._conn.execute(
+                "ALTER TABLE queue ADD COLUMN attempts INTEGER NOT NULL DEFAULT 0"
+            )
         # scan_runs: раньше был PK (profile, ran_on) — «один скан в сутки» на уровне
         # схемы. Теперь сканов несколько за день, поэтому строка на КАЖДЫЙ запуск
         # со временем (ran_at); старые дни переносим как полночь.
@@ -255,10 +293,18 @@ class Store:
                 CREATE INDEX IF NOT EXISTS idx_scan_runs_day ON scan_runs(profile, ran_on);
                 """
             )
+        nt_cols = {r[1] for r in self._conn.execute("PRAGMA table_info(notify_targets)")}
+        if nt_cols and "answered_at" not in nt_cols:
+            self._conn.execute("ALTER TABLE notify_targets ADD COLUMN answered_at TEXT")
         pm_cols = {r[1] for r in self._conn.execute("PRAGMA table_info(profile_meta)")}
         if pm_cols and "ranked_count" not in pm_cols:
             self._conn.execute(
                 "ALTER TABLE profile_meta ADD COLUMN ranked_count INTEGER NOT NULL DEFAULT 0"
+            )
+        if pm_cols and "unjudged_shortlist" not in pm_cols:
+            self._conn.execute(
+                "ALTER TABLE profile_meta "
+                "ADD COLUMN unjudged_shortlist INTEGER NOT NULL DEFAULT 0"
             )
 
     def _applied_ids(self, profile: str) -> set[str]:
@@ -384,6 +430,13 @@ class Store:
             "employer=excluded.employer, title=excluded.title, updated_at=excluded.updated_at",
             (chat_id, state, fingerprint, employer, title),
         )
+        stamp = (
+            "NULL" if state in _NEEDS_USER_STATES else "datetime('now','localtime')"
+        )
+        self._conn.execute(
+            f"UPDATE notify_targets SET answered_at = {stamp} WHERE chat_id = ?",
+            (chat_id,),
+        )
         self._conn.commit()
 
     def chat_states(self) -> dict[str, int]:
@@ -494,7 +547,7 @@ class Store:
     def candidates_for(self, profile: str) -> list[tuple]:
         cur = self._conn.execute(
             "SELECT q.vacancy_id, q.group_name, q.title, q.url, q.body, q.embedding, "
-            "       q.published_at, q.employer, q.enriched "
+            "       q.published_at, q.employer, q.enriched, q.title_fit "
             "FROM queue q WHERE q.profile = ? AND q.unavailable = 0 AND NOT EXISTS ("
             "  SELECT 1 FROM applications a "
             "  WHERE a.vacancy_id = q.vacancy_id AND a.profile = ?"
@@ -511,6 +564,85 @@ class Store:
             (profile, max(0, limit)),
         )
         return cur.fetchall()
+
+    _UNJUDGED_WHERE = (
+        "q.profile = ? AND q.enriched = 1 AND q.unavailable = 0 AND q.title_fit IS NULL "
+        "AND NOT EXISTS ("
+        "  SELECT 1 FROM applications a "
+        "  WHERE a.vacancy_id = q.vacancy_id AND a.profile = q.profile"
+        ")"
+    )
+
+    def unjudged_count(self, profile: str) -> int:
+        cur = self._conn.execute(
+            f"SELECT COUNT(*) FROM queue q WHERE {self._UNJUDGED_WHERE}", (profile,)
+        )
+        return int(cur.fetchone()[0])
+
+    def set_title_fit(self, profile: str, vacancy_id: str, fit: int, why: str = "") -> None:
+        """Вердикт судьи заголовка (0-10) и его причина."""
+        self._conn.execute(
+            "UPDATE queue SET title_fit = ?, title_why = ? WHERE profile = ? AND vacancy_id = ?",
+            (int(fit), (why or "").strip() or None, profile, vacancy_id),
+        )
+        self._conn.commit()
+
+    def title_fits(self, profile: str) -> list[tuple]:
+        """(vacancy_id, title_fit, title_why) по осуждённым вакансиям профиля."""
+        cur = self._conn.execute(
+            "SELECT vacancy_id, title_fit, title_why FROM queue "
+            "WHERE profile = ? AND title_fit IS NOT NULL",
+            (profile,),
+        )
+        return cur.fetchall()
+
+    # Таблицы, где профиль оставляет след. Ключ дедупа/лимитов/счётчиков — колонка
+    # profile, поэтому «забыть профиль» = вычистить его из каждой.
+    _PROFILE_TABLES = (
+        "queue", "applications", "events", "profile_meta", "scan_runs",
+        "notify_targets", "pending_replies",
+    )
+
+    def forget_profile(self, profile: str) -> dict[str, int]:
+        """Удалить профиль из БД целиком. Возвращает {таблица: сколько строк снято}.
+
+        Нужно, когда направление закрыто: пул чужих вакансий иначе продолжает
+        занимать место и попадать в счётчики, а история откликов воскресит дедуп,
+        если профиль когда-нибудь заведут заново под тем же именем.
+        """
+        removed: dict[str, int] = {}
+        for table in self._PROFILE_TABLES:
+            cur = self._conn.execute(
+                f"DELETE FROM {table} WHERE profile = ?", (profile,)
+            )
+            removed[table] = int(cur.rowcount)
+        self._conn.commit()
+        return removed
+
+    def clear_title_fits(self, profile: str) -> int:
+        """Сбросить вердикты профиля (правка target_role обесценивает старые баллы)."""
+        cur = self._conn.execute(
+            "UPDATE queue SET title_fit = NULL, title_why = NULL "
+            "WHERE profile = ? AND title_fit IS NOT NULL",
+            (profile,),
+        )
+        self._conn.commit()
+        return int(cur.rowcount)
+
+    def bump_attempt(self, profile: str, vacancy_id: str) -> int:
+        """+1 к счётчику безрезультатных заходов, возвращает новое значение."""
+        self._conn.execute(
+            "UPDATE queue SET attempts = attempts + 1 "
+            "WHERE profile = ? AND vacancy_id = ?",
+            (profile, vacancy_id),
+        )
+        self._conn.commit()
+        cur = self._conn.execute(
+            "SELECT attempts FROM queue WHERE profile = ? AND vacancy_id = ?",
+            (profile, vacancy_id),
+        )
+        row = cur.fetchone()
+        return int(row[0]) if row else 0
 
     def mark_unavailable(self, profile: str, vacancy_id: str) -> None:
         self._conn.execute(
@@ -638,6 +770,29 @@ class Store:
         ).fetchone()
         return int(row[0]) if row else 0
 
+    def set_unjudged_shortlist(self, profile: str, count: int) -> None:
+        """Сколько в ШОРТЛИСТЕ вакансий без вердикта судьи — то есть сколько работы
+        реально осталось судье. Пишет тот, кто шортлист посчитал (фаза откликов и
+        проход судейства); summary отдаёт это число виджету, чтобы тот не гонял
+        судейство вхолостую (см. unjudged_count — там весь пул, и он не сходится
+        к нулю никогда).
+        """
+        self._conn.execute(
+            "INSERT INTO profile_meta(profile, unjudged_shortlist, updated_at) "
+            "VALUES (?, ?, datetime('now','localtime')) "
+            "ON CONFLICT(profile) DO UPDATE SET "
+            "unjudged_shortlist = excluded.unjudged_shortlist, "
+            "updated_at = excluded.updated_at",
+            (profile, max(0, int(count))),
+        )
+        self._conn.commit()
+
+    def get_unjudged_shortlist(self, profile: str) -> int:
+        row = self._conn.execute(
+            "SELECT unjudged_shortlist FROM profile_meta WHERE profile = ?", (profile,)
+        ).fetchone()
+        return int(row[0]) if row else 0
+
     def get_top(self, profile: str) -> list[str]:
         row = self._conn.execute(
             "SELECT top_json FROM profile_meta WHERE profile = ?", (profile,)
@@ -710,6 +865,8 @@ class Store:
             "expired": counts["expired"],
             "groups": self.new_by_group(profile, group_names),
             "unenriched": self.unenriched_count(profile),
+            "unjudged": self.get_unjudged_shortlist(profile),
+            "unjudged_pool": self.unjudged_count(profile),
             "pool_total": self.pool_total(profile),
             "found_today": self.found_today(profile),
             "enriched_today": self.enriched_today(profile),
@@ -757,10 +914,37 @@ class Store:
         return [PendingReply(*r) for r in self._conn.execute(sql, params).fetchall()]
 
     def mark_reply_delivered(self, update_id: int) -> None:
+        row = self._conn.execute(
+            "SELECT chat_id FROM pending_replies WHERE update_id = ?", (int(update_id),)
+        ).fetchone()
+        if row:
+            self.mark_notify_answered(row[0])
         self._conn.execute(
             "DELETE FROM pending_replies WHERE update_id = ?", (int(update_id),)
         )
         self._conn.commit()
+
+    def mark_notify_answered(self, chat_id: str) -> None:
+        """Погасить пинги по чату: вопрос закрыт, человек больше не нужен."""
+        self._conn.execute(
+            "UPDATE notify_targets SET answered_at = datetime('now','localtime') "
+            "WHERE chat_id = ? AND answered_at IS NULL",
+            (str(chat_id),),
+        )
+        self._conn.commit()
+
+    def pending_notify_chats(self) -> list[PendingChat]:
+        """Чаты, которые ждут моего ответа: по строке на чат, свежие сверху."""
+        rows = self._conn.execute(
+            "SELECT t.profile, t.chat_id, c.employer, c.title "
+            "FROM notify_targets t LEFT JOIN chats c ON c.chat_id = t.chat_id "
+            "WHERE t.answered_at IS NULL "
+            f"AND (c.state IS NULL OR c.state IN ({', '.join('?' * len(_NEEDS_USER_STATES))})) "
+            "GROUP BY t.profile, t.chat_id "
+            "ORDER BY MAX(t.created_at) DESC, MAX(t.tg_message_id) DESC",
+            _NEEDS_USER_STATES,
+        ).fetchall()
+        return [PendingChat(r[0], r[1], r[2] or "", r[3] or "") for r in rows]
 
     def bump_reply_attempts(self, update_id: int) -> int:
         self._conn.execute(

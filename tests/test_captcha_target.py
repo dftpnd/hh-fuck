@@ -13,9 +13,18 @@ def _bundle(profile):
     return load_site_bundle(CFG, CFG.parent / "profiles" / f"{profile}.yaml")
 
 
+def _profiles():
+    """Профили с диска, а не списком в тесте: направления заводят и закрывают."""
+    return sorted(
+        p.stem for p in (CFG.parent / "profiles").glob("*.yaml")
+        if not p.name.endswith(".example.yaml")
+    )
+
+
 def test_captcha_goes_to_operator_for_every_profile():
     s = Settings(captcha_chat_id=DFTPND)
-    for prof in ("back", "llm", "analyst", "fullstack"):
+    assert _profiles(), "не найдено ни одного профиля"
+    for prof in _profiles():
         assert captcha_target(s, _bundle(prof)) == DFTPND
 
 

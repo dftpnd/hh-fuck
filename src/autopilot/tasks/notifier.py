@@ -18,7 +18,7 @@ from . import chat_rules
 
 # Deep-link на конкретный диалог. Если hh не открывает чат по id — сменить здесь
 # на "https://hh.ru/chat" (список диалогов).
-_CHAT_URL = "https://hh.ru/chat/{id}"
+CHAT_URL = "https://hh.ru/chat/{id}"
 # Окно повтора напоминания о зависшем чате (дни). Номер окна входит в ключ дедупа,
 # поэтому напоминание само пере-взводится раз в столько дней.
 REMIND_WINDOW_DAYS = 2
@@ -75,7 +75,7 @@ class OutcomeNotifier:
         preview = (entry.status or "").strip()
         if preview:
             lines.append(f"«{preview[:_QUOTE_MAX]}»")
-        lines.append(f"→ {_CHAT_URL.format(id=entry.id)}")
+        lines.append(f"→ {CHAT_URL.format(id=entry.id)}")
         return "\n".join(lines)
 
     async def notify_form_submitted(self, entry, form_url: str, filled: int) -> None:
@@ -136,7 +136,7 @@ class OutcomeNotifier:
         ]
         if tail:
             lines.append(tail)
-        lines.append(f"→ {_CHAT_URL.format(id=entry.id)}")
+        lines.append(f"→ {CHAT_URL.format(id=entry.id)}")
         return "\n".join(lines)
 
     async def _emit(self, event: str, title: str, entry, last) -> None:
@@ -163,5 +163,5 @@ class OutcomeNotifier:
             lines.append(f"Ссылка на вакансию: {vacancy_url}")
         if self._resume_url:
             lines.append(f"Моя анкета: {self._resume_url}")
-        lines.append(f"→ {_CHAT_URL.format(id=entry.id)}")
+        lines.append(f"→ {CHAT_URL.format(id=entry.id)}")
         return "\n".join(lines)

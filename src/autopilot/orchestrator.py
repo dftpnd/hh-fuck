@@ -13,11 +13,12 @@ from .embed import Embedder
 from .llm import LlmUnavailable, QwenBrain
 from .notify import TelegramNotifier, notifications_enabled
 from .pause import PauseGate
-from .reviewer import LetterReviewer
 from .site import ADAPTERS
 from .site.hh_fetch import BrowserFetcher
 from .store import Store
 from .tasks import ActionGuard, ChatResponder, ListingHunter, PoolEnricher
+from .tasks.shortlist import Shortlist
+from .tasks.title_fit import TitleJudge
 from .tasks.notifier import OutcomeNotifier
 
 
@@ -60,7 +61,6 @@ async def _build(
     store = Store(settings.db_path)
     guard = ActionGuard(settings.dry_run, settings.require_approval)
 
-    reviewer = LetterReviewer(brain, bundle.prompts.letter_review, bundle.contacts)
     answerer = QuestionAnswerer(
         brain, bundle.prompts.question_answer, bundle.prompts.question_review
     )
@@ -93,8 +93,8 @@ async def _build(
         )
     apply_groups = bundle.groups or [g.name for g in bundle.site.groups()]
     listings = ListingHunter(
-        adapter, brain, store, guard, bundle.prompts, bundle.listings_filter,
-        reviewer, answerer,
+        adapter, store, guard, bundle.listings_filter,
+        bundle.cover_letter, bundle.contacts, answerer,
         embedder=Embedder(settings.embed_model, settings.embed_device),
         profile=settings.profile_name,
         profile_text=bundle.profile,
@@ -104,6 +104,33 @@ async def _build(
         pause_gate=pause_gate,
     )
     return chat, listings, store
+
+
+def _title_judge(brain: QwenBrain, bundle: SiteBundle) -> TitleJudge | None:
+    """Судья заголовка профиля или None, если судить не по чему.
+
+    Нужны обе половины: промпт судьи (общий, в base config) и target_role профиля
+    (в оверлее). Нет target_role — профиль работает по-старому, и порог
+    title_min_fit у него должен быть 0, иначе пул встанет весь неосуждённым.
+    """
+    if not bundle.prompts.title_fit or not bundle.target_role:
+        logger.info(
+            "Судья заголовка выключен (нет prompts.title_fit или target_role профиля)."
+        )
+        return None
+    return TitleJudge(brain, bundle.prompts.title_fit, bundle.target_role)
+
+
+def _shortlist(settings: Settings, bundle: SiteBundle, store: Store) -> Shortlist:
+    """Кандидаты профиля на отклик — тот же отбор, что и в фазе откликов."""
+    return Shortlist(
+        store,
+        Embedder(settings.embed_model, settings.embed_device),
+        settings.profile_name,
+        bundle.profile,
+        groups=bundle.groups or [g.name for g in bundle.site.groups()],
+        min_similarity=settings.min_similarity,
+    )
 
 
 async def run_once(settings: Settings, bundle: SiteBundle) -> None:
@@ -266,6 +293,61 @@ async def run_enrich(settings: Settings, bundle: SiteBundle) -> None:
             store.close()
 
 
+async def run_judge(settings: Settings, bundle: SiteBundle, rejudge: bool = False) -> None:
+    """Оценка заголовков LLM-судьёй: браузер не нужен, только БД и модель.
+
+    Судим ШОРТЛИСТ — тех, кто может дойти до отклика (группы профиля,
+    обогащённость, порог косинуса). Судить весь пул было бы вчетверо-двадцатеро
+    дороже: у фулстака 18.08 шортлист — 11 вакансий против 282 обогащённых.
+
+    Гонять эту фазу нужно после скана и обогащения (у необогащённых вектор от
+    карточки, шортлист по ним врёт) и после правки target_role — тогда с
+    rejudge=True, чтобы сбросить обесценившиеся баллы.
+    """
+    gate = _install_pause_gate()
+    store = Store(settings.db_path)
+    try:
+        if rejudge:
+            cleared = store.clear_title_fits(settings.profile_name)
+            logger.info("Сброшено баллов заголовка: {} — оцениваю заново.", cleared)
+        await _judge_shortlist(settings, bundle, store, gate)
+    finally:
+        store.close()
+
+
+async def _judge_shortlist(
+    settings: Settings, bundle: SiteBundle, store: Store, gate: PauseGate
+) -> int:
+    """Судить шортлист профиля до последнего вердикта. Возвращает число новых.
+
+    Общее тело для фазы `run --judge` и старта фазы откликов: без вердикта
+    отклика не будет (_drop_by_title_fit fail-closed), поэтому судейство обязано
+    случиться раньше первого прохода, а не отдельной кнопкой.
+    """
+    enricher = PoolEnricher(
+        store,
+        Embedder(settings.embed_model, settings.embed_device),
+        bundle.listings_filter,
+        settings.profile_name,
+        fetcher=None,  # судейству браузер не нужен
+        judge=_title_judge(QwenBrain(settings), bundle),
+        shortlist=_shortlist(settings, bundle, store),
+        pause_gate=gate,
+    )
+    total = 0
+    while True:
+        await gate.wait_if_paused()
+        done = await enricher.judge_titles()
+        if done == 0:
+            break
+        total += done
+    logger.info(
+        "Судейство завершено: {} новых вердиктов. Без вердикта в шортлисте: {}",
+        total, len(_shortlist(settings, bundle, store).unjudged()),
+    )
+    return total
+
+
 async def run_fill_form(settings: Settings, bundle: SiteBundle, url: str, submit: bool) -> None:
     """Разовый прогон агента по форме — для отладки на живых сайтах без ожидания письма.
 
@@ -316,11 +398,15 @@ async def _preflight_llm(settings: Settings, bundle: SiteBundle) -> None:
         raise SystemExit(1) from exc
 
 
-async def run_forever(settings: Settings, bundle: SiteBundle, *, phase: str) -> None:
+async def run_forever(
+    settings: Settings, bundle: SiteBundle, *, phase: str, chat_once: bool = False
+) -> None:
     """Постоянная работа автопилота в ОДНОЙ фазе (одно окно браузера).
 
     Фазы запускаются по отдельности вручную (кнопками виджета), одновременно не бывают:
       * phase="chat"  — крутим только чат: обработать всех ждущих, пауза, повтор;
+        с chat_once=True — ровно один проход и выход, без паузы до следующего
+        (виджет так гоняет чат, пока дневной лимит откликов не выбран);
       * phase="apply" — крутим только отклики: проход выдачи, пауза (короче, если были
         новые отклики; длиннее — если пусто/лимит), повтор.
 
@@ -355,6 +441,12 @@ async def run_forever(settings: Settings, bundle: SiteBundle, *, phase: str) -> 
                         # виджет увидит завершение процесса и поведёт ход дальше.
                         logger.info("Чат разобран — отвечать нечего, завершаю фазу чата.")
                         return
+                    if chat_once:
+                        logger.info(
+                            "Проход чата закончен (обработано {}) — режим одного прохода, "
+                            "завершаю фазу чата.", acted,
+                        )
+                        return
                     gap = bundle.site.chat_poll_seconds
                     logger.info(
                         "😴 Проход чата закончен (обработано {}). Сплю {} до следующего.",
@@ -366,6 +458,16 @@ async def run_forever(settings: Settings, bundle: SiteBundle, *, phase: str) -> 
                     "Автопилот запущен: отклики из очереди скана. dry_run={}",
                     settings.dry_run,
                 )
+                try:
+                    await _judge_shortlist(settings, bundle, store, gate)
+                except Exception:  # noqa: BLE001 — судейство не должно ронять фазу
+                    logger.exception(
+                        "Ошибка судейства заголовков — иду откликаться на уже осуждённых"
+                    )
+                try:
+                    await listings.bump_resumes()
+                except Exception:  # noqa: BLE001 — подъём резюме не должен ронять фазу
+                    logger.exception("Не смог поднять резюме в поиске — продолжаю")
                 while True:
                     await gate.wait_if_paused()  # не начинать проход, стоя на паузе
                     handled = 0

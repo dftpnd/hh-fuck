@@ -5,6 +5,11 @@
 за DDoS-Guard и голым GET не отдаётся, поэтому ходим через persistent-браузер той же
 сессией, что scan/apply (см. BrowserFetcher). Это тот же вектор, что потом решает подбор
 под резюме в apply_from_queue, только теперь считается от ПОЛНОГО описания, а не карточки.
+
+Здесь же живёт judge_titles() — вердикты LLM-судьи по ЗАГОЛОВКУ (tasks.title_fit)
+для шортлиста профиля. Отдельным шагом ПОСЛЕ обогащения, а не внутри него: у
+необогащённой вакансии вектор считан от карточки выдачи, поэтому её место в
+шортлисте ещё неизвестно, и судить рано. Браузер судейству не нужен.
 """
 from __future__ import annotations
 
@@ -20,6 +25,8 @@ from ..embed import Embedder
 from ..pause import PauseGate
 from ..site.hh_fetch import VacancyUnavailable
 from ..store import Store
+from .shortlist import Shortlist
+from .title_fit import TitleJudge
 
 MIN_BODY_LEN = 100
 
@@ -42,6 +49,8 @@ class PoolEnricher:
         profile: str,
         *,
         fetcher: VacancyFetcher,
+        judge: TitleJudge | None = None,
+        shortlist: Shortlist | None = None,
         pause_gate: PauseGate | None = None,
     ) -> None:
         self._store = store
@@ -49,6 +58,11 @@ class PoolEnricher:
         self._flt = flt
         self._profile = profile
         self._fetcher = fetcher
+        # Судья заголовка. None — у профиля не задана target_role: обогащаем как
+        # раньше, вердикт остаётся NULL, а порог title_min_fit у такого профиля 0.
+        self._judge = judge
+        # Кого судить: те же кандидаты, что рассматривает отклик (tasks.shortlist).
+        self._shortlist = shortlist
         self._pause = pause_gate
 
     async def enrich_pool(self, max_items: int | None = None) -> int:
@@ -86,6 +100,41 @@ class PoolEnricher:
             done, len(rows), self._store.unenriched_count(self._profile),
         )
         return done
+
+    async def judge_titles(self, max_items: int | None = None) -> int:
+        """Вердикты судьи для шортлиста профиля. Возвращает число новых вердиктов.
+
+        Судим только тех, кто может дойти до отклика: у фулстака 18.08 это 11
+        вакансий против 282 обогащённых без вердикта — остальные 96% отсеиваются
+        группами и порогом косинуса ещё до судьи, и платить за них незачем. Браузер здесь не нужен, поэтому идём без человеческих пауз.
+        """
+        if self._judge is None or self._shortlist is None:
+            return 0
+        cap = max_items if max_items is not None else self._flt.enrich_max_per_run
+        rows = self._shortlist.unjudged()[:max(0, cap)]
+        if not rows:
+            return 0
+        logger.info("Оценка заголовков (LLM): {} вакансий из шортлиста.", len(rows))
+        done = 0
+        for vid, title, employer in rows:
+            if self._pause is not None:
+                await self._pause.wait_if_paused()
+            if self._judge_one(vid, title, employer):
+                done += 1
+        logger.info("Заголовки оценены: {}/{} за проход.", done, len(rows))
+        return done
+
+    def _judge_one(self, vid: str, title: str, employer: str) -> bool:
+        """Вердикт по заголовку в пул. False — судьи нет либо LLM не ответила."""
+        if self._judge is None:
+            return False
+        verdict = self._judge.score(title, employer or "")
+        if verdict is None:
+            return False  # вернётся следующим проходом судейства
+        fit, why = verdict
+        self._store.set_title_fit(self._profile, vid, fit, why)
+        logger.info("🎯 Заголовок «{}»: fit={} ({})", title, fit, why or "без пояснения")
+        return True
 
     async def _pace(self) -> None:
         """Короткая человеческая пауза между запросами обогащения."""

@@ -19,6 +19,14 @@ class Sel:
     card_title = "[data-qa='serp-item__title']"
     card_employer = "[data-qa='vacancy-serp__vacancy-employer-text']"
 
+    # --- профиль соискателя: поднять резюме в поиске ---
+    # hh даёт кнопку раз в 4 часа; когда таймер не вышел — её на странице нет.
+    profile_url = "https://hh.ru/applicant/profile/me?hhtmFrom=main&hhtmFromLabel=header"
+    resume_update_button = (
+        "[data-qa~='resume-update-button']:not([disabled]), "
+        "[data-qa='resume-update-button resume-update-button_actions']"
+    )
+
     # --- страница вакансии /vacancy/<id> ---
     vacancy_description = "[data-qa='vacancy-description']"
     # Состояние отклика ВИДНО на самой вакансии — и это единственное безопасное место

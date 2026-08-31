@@ -80,6 +80,9 @@ class HhAdapter:
     async def open_listings(self) -> None:
         await self._listings.open_listings()
 
+    async def bump_resumes(self) -> int:
+        return await self._listings.bump_resumes()
+
     async def read_listings(self) -> list[Listing]:
         return await self._listings.read_listings()
 

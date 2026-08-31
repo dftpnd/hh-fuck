@@ -19,7 +19,7 @@ from .hh_selectors import Sel, age_days
 from .webform import fill_web_form, is_google_form
 
 # Чтение сообщений открытого диалога (вызывается дважды — «осадка», см. read_chat).
-# Свежесть НЕ определяем: она проверяется на уровне списка (within_2days по времени ячейки).
+# Свежесть НЕ определяем: она проверяется на уровне списка (chat_rules.is_fresh по возрасту ячейки).
 _READ_MSGS_JS = r"""()=>{
   const conts=document.querySelectorAll("[data-qa^='chatik-chat-message-']:not([data-qa$='-text'])");
   const out=[];

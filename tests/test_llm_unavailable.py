@@ -75,25 +75,31 @@ class _StubEmbedder:
 
 
 class _FakeAdapter:
+    """Работодатель задал вопрос в форме — ответ на него идёт через LLM."""
+
     async def read_listing_details(self, listing):
         return "полное описание rust"
 
     async def open_response(self, listing):
         pass
 
+    async def submit_response(self, listing, text, answer_question):
+        answer_question("Есть опыт с Rust?", [])
 
-class _RaisingBrain:
-    def complete(self, system, user):
+
+class _OkGuard:
+    async def allow(self, kind, context, proposed):
+        return True
+
+
+class _RaisingAnswerer:
+    def answer(self, question, jd):
         raise LlmUnavailable("400: модель отвергнута провайдером")
 
 
 class _Flt:
     daily_limit = 100
     max_per_run = 5
-
-
-class _Prompts:
-    listing_system = "sys"
 
 
 def _vec():
@@ -105,8 +111,8 @@ def test_apply_leaves_vacancy_in_pool_on_llm_unavailable(tmp_path):
     store.enqueue("p", "Rust", "1", "Rust dev", "https://hh.ru/vacancy/1", "rust", _vec())
     store.enrich_row("p", "1", "полное описание rust", "2026-07-01", _vec())
     hunter = ListingHunter(
-        adapter=_FakeAdapter(), brain=_RaisingBrain(), store=store, guard=None,
-        prompts=_Prompts(), flt=_Flt(), reviewer=None, answerer=None,
+        adapter=_FakeAdapter(), store=store, guard=_OkGuard(),
+        flt=_Flt(), letter="письмо", contacts="контакты", answerer=_RaisingAnswerer(),
         embedder=_StubEmbedder(), profile="p", profile_text="резюме",
     )
     handled = asyncio.run(hunter.apply_from_queue())

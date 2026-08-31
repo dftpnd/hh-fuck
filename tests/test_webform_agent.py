@@ -222,3 +222,60 @@ def test_llm_failure_before_submit_is_stuck():
     assert res["status"] == "stuck"
     assert "LlmUnavailable" in res["reason"]
     assert page.acted == []
+
+
+# --- «Откликнуться» на лендинге — вход в анкету, а не её отправка ---
+
+def _btn(ref, label):
+    return {"ref": ref, "kind": "button", "label": label, "options": [], "required": False,
+            "value": "", "href": "", "foreign": False}
+
+
+def _field(ref, label):
+    return {"ref": ref, "kind": "text", "label": label, "options": [], "required": True,
+            "value": "", "href": "", "foreign": False}
+
+
+class LandingPage:
+    """Страница вакансии: сначала одна кнопка «ОТКЛИКНУТЬСЯ», после клика — анкета."""
+
+    def __init__(self):
+        self.opened = False
+        self.acted = []
+
+    async def snap(self):
+        if not self.opened:
+            return [_btn(0, "ОТКЛИКНУТЬСЯ")]
+        return [_field(0, "Имя и фамилия"), _btn(1, "ОТПРАВИТЬ ЗАЯВКУ")]
+
+    async def act(self, action, elements):
+        self.acted.append((action["action"], action["ref"]))
+        if not self.opened and action["action"] == "click":
+            self.opened = True
+
+
+def test_apply_button_without_fields_opens_form_instead_of_ending_dry_run():
+    page = LandingPage()
+    brain = FakeBrain(['{"action":"click","ref":0}', '{"action":"fill","ref":0}',
+                       '{"action":"click","ref":1}'])
+    res = asyncio.run(_agent(brain, submit=False).run(page.snap, page.act))
+    assert page.acted == [("click", 0), ("fill", 0)]
+    assert res["filled"] == 1
+    assert res["status"] == "filled"
+
+
+def test_apply_button_next_to_fields_still_counts_as_submit():
+    page = FakePage()
+    brain = FakeBrain(['{"action":"fill","ref":0}', '{"action":"click","ref":1}',
+                       '{"action":"done","ref":-1}'])
+    page.snap = _snap_with_apply_label(page)
+    res = asyncio.run(_agent(brain).run(page.snap, page.act))
+    assert res["status"] == "submitted"
+
+
+def _snap_with_apply_label(page):
+    async def snap():
+        if page.done_clicked and page.vanishing:
+            return [_field(0, "Спасибо, заявка принята")]
+        return [_field(0, "Имя"), _btn(1, "Откликнуться")]
+    return snap

@@ -227,3 +227,12 @@ def test_match_option_still_exact_matches_short_answer():
 
 def test_match_option_refuses_ambiguous_substring():
     assert match_option("Разработчик", ["Разработчик Python", "Разработчик Go"]) == ""
+
+
+# --- элемент из iframe: метка внутри фрейма своя, сквозной ref для неё не годится ---
+
+def test_apply_uses_frame_local_ref_when_element_comes_from_iframe():
+    els = [{"ref": 7, "local": 2, "frame": 1, "kind": "text", "label": "Имя", "options": [],
+            "required": True, "value": "", "href": "", "foreign": False}]
+    page, _ = _apply({"action": "fill", "ref": 7}, els)
+    assert ("fill", '[data-af-ref="2"]', "Максим") in page.calls

@@ -19,8 +19,8 @@ class _StubEmbedder:
 
 def _hunter(store):
     return ListingHunter(
-        adapter=None, brain=None, store=store, guard=None, prompts=None,
-        flt=None, reviewer=None, answerer=None, embedder=_StubEmbedder(),
+        adapter=None, store=store, guard=None,
+        flt=None, letter="письмо", contacts="контакты", answerer=None, embedder=_StubEmbedder(),
         profile="p", profile_text="резюме",
     )
 

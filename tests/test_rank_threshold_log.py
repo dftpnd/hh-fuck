@@ -28,11 +28,11 @@ def _blob(x, y):
 
 def _hunter(store, min_similarity):
     flt = SimpleNamespace(
-        daily_limit=200, max_per_run=42, exclude_title_keywords=[],
+        daily_limit=200, max_per_run=42,
     )
     return ListingHunter(
-        adapter=None, brain=None, store=store, guard=None, prompts=None,
-        flt=flt, reviewer=None, answerer=None, embedder=_StubEmbedder(),
+        adapter=None, store=store, guard=None,
+        flt=flt, letter="письмо", contacts="контакты", answerer=None, embedder=_StubEmbedder(),
         profile="p", profile_text="резюме", min_similarity=min_similarity,
     )
 

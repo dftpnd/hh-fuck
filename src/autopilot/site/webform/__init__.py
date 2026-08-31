@@ -18,7 +18,7 @@ from loguru import logger
 from . import guard
 from .actions import apply as apply_action
 from .agent import FormAgent
-from .snapshot import COLLECT_JS, trim
+from .snapshot import COLLECT_JS, has_fields, trim
 
 _GOOGLE_HOSTS = ("forms.gle", "docs.google.com/forms")
 _CAPTCHA_FRAME_MARKERS = ("recaptcha", "hcaptcha", "turnstile")
@@ -70,6 +70,56 @@ async def _gate_reason(page) -> str:
     return ""
 
 
+async def _visible_frames(page) -> list:
+    """Главный фрейм плюс видимые iframe: анкету на карьерной странице часто
+    встраивают в iframe, а в главном документе полей нет вовсе. Невидимые фреймы
+    (виджеты чата, пиксели аналитики) отбрасываем — их поля агенту не нужны."""
+    frames = list(getattr(page, "frames", None) or [])
+    if not frames:
+        return [page]
+    keep = [frames[0]]
+    for frame in frames[1:]:
+        try:
+            box = await (await frame.frame_element()).bounding_box()
+        except Exception:  # noqa: BLE001 — фрейм мог уехать; лучше осмотреть, чем потерять
+            box = None
+        if box is None or (box.get("width", 0) > 0 and box.get("height", 0) > 0):
+            keep.append(frame)
+    return keep
+
+
+async def collect_frames(page) -> tuple[list[dict], list]:
+    """Снимок со всех фреймов страницы: сквозной ref для LLM, фрейм и его
+    собственная метка — для клика. Возвращает элементы и список фреймов.
+
+    Если поля нашлись ТОЛЬКО во вложенном фрейме — отдаём агенту один этот фрейм.
+    Вокруг встроенной анкеты живёт целый лендинг с меню, футером и промо-поп-апом;
+    оставь их в снимке — и агент посреди заполнения уходит по чужой ссылке, теряя
+    уже введённое."""
+    frames = await _visible_frames(page)
+    snapshots: list[tuple] = []
+    for frame in frames:
+        try:
+            raw = await frame.evaluate(COLLECT_JS)
+        except Exception:  # noqa: BLE001 — недоступный фрейм не должен рушить снимок
+            continue
+        snapshots.append((frame, raw or []))
+    embedded = [(frame, raw) for frame, raw in snapshots[1:] if has_fields(raw)]
+    if embedded and not (snapshots and has_fields(snapshots[0][1])):
+        snapshots = embedded
+    elements: list[dict] = []
+    used: list = []
+    for frame, raw in snapshots:
+        index = len(used)
+        used.append(frame)
+        for el in raw:
+            el["local"] = el["ref"]
+            el["frame"] = index
+            el["ref"] = len(elements)
+            elements.append(el)
+    return elements, used
+
+
 async def _shoot(page, shot_dir, tag: str) -> str:
     """Скриншот тупика. Пустая строка — если снять не удалось (не критично)."""
     if not shot_dir:
@@ -106,11 +156,17 @@ async def fill_web_form(context, url: str, answer, submit: bool, cv_path=None,
         await page.goto(url, wait_until="domcontentloaded", timeout=45000)
         await page.wait_for_timeout(3000)
 
+        frames: list = []
+
         async def snap():
-            return trim(await page.evaluate(COLLECT_JS))
+            elements, frames[:] = await collect_frames(page)
+            return trim(elements)
 
         async def act(action, elements):
-            await apply_action(page, action, elements, answer, cv_path)
+            el = next((e for e in elements if e["ref"] == action["ref"]), None)
+            index = (el or {}).get("frame")
+            holder = frames[index] if index is not None and index < len(frames) else page
+            await apply_action(holder, action, elements, answer, cv_path)
 
         agent = FormAgent(brain, submit, cv_path)
         result = await agent.run(snap, act)

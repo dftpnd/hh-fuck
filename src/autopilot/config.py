@@ -5,7 +5,7 @@ from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
 import yaml
-from pydantic import BaseModel, field_validator
+from pydantic import BaseModel, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -144,10 +144,10 @@ class SiteConfig(BaseModel):
 class ListingsFilter(BaseModel):
     include_keywords: list[str] = []
     exclude_keywords: list[str] = []
-    # Стоп-слова по ЗАГОЛОВКУ для откликов из пула: junior/QA/стажёр лексически
-    # близки к резюме (эмбеддинг их не отсекает), а по заголовку режутся точно —
-    # сеньорская вакансия с «менторить джунов» в теле не страдает.
-    exclude_title_keywords: list[str] = []
+    # Порог балла LLM-судьи заголовка (0-10): вакансии ниже — не откликаемся, как и
+    # те, у кого вердикта ещё нет (fail-closed, см. ListingHunter._drop_by_title_fit).
+    # 0 — фильтр выключен: профиль без target_role работает по-старому.
+    title_min_fit: int = 0
     max_per_run: int = 5
     # Не откликаться больше N раз за сутки (анти-спам, человекоподобие).
     daily_limit: int = 30
@@ -163,14 +163,14 @@ class ListingsFilter(BaseModel):
 
 class Prompts(BaseModel):
     chat_system: str
-    listing_system: str
-    # Промпт ревьюера письма (второй проход). Пусто -> ревью пропускается.
-    letter_review: str = ""
     # Ответы на вопросы работодателя: генерация ответа и его ужимание ревьюером.
     question_answer: str = ""
     question_review: str = ""
     # Ответ рекрутёру (кнопка «Ответить HR» в виджете). Пусто -> используется chat_system.
     hr_reply: str = ""
+    # Судья заголовка вакансии (балл 0-10 к target_role профиля, см. tasks.title_fit).
+    # Пусто -> судья не собирается, вердиктов нет.
+    title_fit: str = ""
 
 
 class SiteBundle(BaseModel):
@@ -179,6 +179,10 @@ class SiteBundle(BaseModel):
     # Контактный блок, который дописывается в конец письма ДОСЛОВНО (в коде,
     # чтобы LLM не переврала телефон/почту). Пусто -> ничего не добавляем.
     contacts: str = ""
+    # Готовое сопроводительное письмо профиля — СТАТИЧНЫЙ текст приветствия, без
+    # LLM и без подстановок. Работодателю уходит он + блок contacts под ним. Своё
+    # у каждого профиля (в оверлее): подача у бэкенда и фуллстака разная.
+    cover_letter: str = ""
     # Факты о себе для заполнения анкет/гугл-форм (имя, контакты, стек, опыт и т.п.).
     # Держим в конфиге (не в коде), чтобы личные данные не попадали в репозиторий.
     form_facts: str = ""
@@ -192,6 +196,12 @@ class SiteBundle(BaseModel):
     # Ссылка на анкету (резюме) ЭТОГО профиля на hh — уходит в TG-пинг для быстрого
     # доступа. Пусто → строку в уведомлении опускаем.
     resume_url: str = ""
+    # Целевая роль профиля в 2-4 строках: какие ЗАГОЛОВКИ вакансий берём, какие нет,
+    # какой грейд. Это критерий LLM-судьи заголовка (tasks.title_fit) — намеренно НЕ
+    # резюме: резюме перечисляет весь когда-либо тронутый стек и оправдывает что
+    # угодно (именно из-за Go-абзаца в нём фулстак откликался на «Senior Go
+    # разработчик»). Пусто -> судья выключен для профиля.
+    target_role: str = ""
     # Allow-list групп поиска ЭТОГО профиля (имена из site.listings_urls). Пул общий на
     # все группы, но профиль откликается только на вакансии своих групп — иначе фулстак
     # ранжировал бы весь пул и брал чужое (Backend Go и т.п.). Пусто — все группы.
@@ -200,6 +210,43 @@ class SiteBundle(BaseModel):
     site: SiteConfig
     listings_filter: ListingsFilter
     prompts: Prompts
+
+    @model_validator(mode="after")
+    def _cover_letter_is_set(self) -> "SiteBundle":
+        """Пустой шаблон = отклики с пустым письмом, а отклик не отозвать.
+
+        Письмо больше не генерируется, брать его неоткуда, кроме cover_letter,
+        поэтому пустое поле — ошибка конфига, а не тихая деградация в рантайме.
+        """
+        if not self.cover_letter.strip():
+            raise ValueError(
+                "cover_letter обязателен: это текст сопроводительного письма профиля "
+                "(задайте его в config/profiles/<name>.yaml)"
+            )
+        return self
+
+    @model_validator(mode="after")
+    def _judge_is_complete(self) -> "SiteBundle":
+        """Порог судьи без судьи — тихая смерть профиля, ловим здесь.
+
+        title_min_fit > 0 не пропускает вакансии без вердикта (fail-closed), а
+        вердикты выносит судья, которого не собрать без target_role профиля и
+        промпта prompts.title_fit. Профиль с такой парой настроек не откликнется
+        ни разу, и понять это по логу прохода трудно.
+        """
+        if self.listings_filter.title_min_fit <= 0:
+            return self
+        if not self.target_role.strip():
+            raise ValueError(
+                "listings_filter.title_min_fit > 0 требует target_role профиля — "
+                "иначе вердиктов не будет и профиль перестанет откликаться совсем"
+            )
+        if not self.prompts.title_fit.strip():
+            raise ValueError(
+                "listings_filter.title_min_fit > 0 требует prompts.title_fit "
+                "(промпт судьи заголовка) — иначе вердиктов не будет"
+            )
+        return self
 
 
 def load_site_bundle(path: Path, overlay: Path | None = None) -> SiteBundle:
@@ -244,3 +291,14 @@ def _inline_profile(bundle: SiteBundle) -> SiteBundle:
         if isinstance(value, str) and "{profile}" in value:
             setattr(prompts, field, value.replace("{profile}", profile))
     return bundle
+
+
+DEFAULT_PROFILE = "fullstack"
+
+
+def profile_browser_dir(settings: Settings, profile: str | None) -> Path:
+    """Папка persistent-профиля Chromium под аккаунт: базовый профиль живёт в
+    settings.browser_profile_dir, остальные — в data/profiles/<name>/browser-profile."""
+    if not profile or profile == DEFAULT_PROFILE:
+        return settings.browser_profile_dir
+    return settings.db_path.parent / "profiles" / profile / "browser-profile"

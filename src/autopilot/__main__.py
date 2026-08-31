@@ -5,15 +5,26 @@
                       Логин сохранится в persistent-профиле, повторно не нужен.
   autopilot login-google — разовый вход в Google (для гугл-форм с обязательным входом).
   autopilot once    — один проход (чат + объявления). Для отладки селекторов.
-  autopilot run --chat  — постоянная работа: только чаты (одно окно).
+  autopilot run --chat [--chat-once] — только чаты (одно окно). Без флага крутится
+                      постоянно (проход, пауза, повтор), с --chat-once — один проход
+                      и выход.
   autopilot run --scan [--group N] — разовый скан: группы N или всех групп подряд, и выход.
   autopilot run --enrich — обогатить пул целиком: пачками добрать по необогащённым
                       вакансиям полное описание + дату публикации + вектор от полного
                       текста, пока не закончатся, и выход.
+  autopilot run --judge [--rejudge] — оценить заголовки LLM-судьёй и выход. Браузер
+                      не нужен. Судится ШОРТЛИСТ (кандидаты на отклик), а не весь пул.
+                      Гнать после скана и обогащения. --rejudge — сбросить старые
+                      баллы и переоценить (после правки target_role профиля).
   autopilot run --apply — постоянная работа: разбирать очередь скана (одно окно).
+                      Старт фазы сам судит шортлист (как --judge): без вердикта
+                      отклика не будет, поэтому отдельной кнопкой это гнать не нужно.
   autopilot summary --profile <name> [--since <iso>] — JSON-сводка профиля в stdout
                       (счётчики за ход/всё время, новые вакансии по группам, топ, лимит).
                       Только SQL по autopilot.db, без браузера и без torch — для виджета.
+  autopilot chats [--json] [--profile <name>] — чаты, ждущие моего ответа: без флага
+                      открыть их в браузере (окно на аккаунт, вкладка на чат) и держать
+                      окна, пока не закрою; с --json — только список в stdout (для виджета).
   autopilot cleanup — выйти из чатов с отказом и старше 2 недель (--dry: только показать).
   autopilot fill-form --url <ссылка> [--no-submit] — разовый прогон агента по форме
                       работодателя без ожидания письма (для живой отладки).
@@ -32,7 +43,7 @@ from pathlib import Path
 
 from loguru import logger
 
-from .config import Settings, load_site_bundle
+from .config import DEFAULT_PROFILE, Settings, load_site_bundle, profile_browser_dir
 from .logging_setup import setup_logging
 from .store import Store
 
@@ -48,12 +59,9 @@ def _apply_profile(settings: Settings, profile: str | None) -> Path | None:
     fullstack (или без флага) — базовый: залогиненный data/browser-profile и
     базовый config.yaml (без оверлея).
     """
-    name = profile or "fullstack"
+    name = profile or DEFAULT_PROFILE
     settings.profile_name = name
-    if name != "fullstack":
-        settings.browser_profile_dir = (
-            settings.db_path.parent / "profiles" / name / "browser-profile"
-        )
+    settings.browser_profile_dir = profile_browser_dir(settings, name)
     overlay = settings.config_path.parent / "profiles" / f"{name}.yaml"
     logger.info("Профиль {}: браузер {}", name, settings.browser_profile_dir)
     return overlay
@@ -99,7 +107,7 @@ def main() -> None:
         "command",
         choices=[
             "login", "login-google", "once", "run", "summary", "cleanup", "reply-hr",
-            "fill-form",
+            "fill-form", "chats",
         ],
         help="что делать",
     )
@@ -111,6 +119,10 @@ def main() -> None:
     parser.add_argument(
         "--chat", action="store_true",
         help="run: вести только чаты (одно окно). Взаимоисключающе с --apply",
+    )
+    parser.add_argument(
+        "--chat-once", action="store_true",
+        help="run --chat: один проход по чатам и выход, без ожидания следующего прохода",
     )
     parser.add_argument(
         "--apply", action="store_true",
@@ -125,8 +137,21 @@ def main() -> None:
         help="run: разово обогатить пул (полное описание + дата + вектор) и выход",
     )
     parser.add_argument(
+        "--judge", action="store_true",
+        help="run: оценить заголовки шортлиста LLM-судьёй и выход (без браузера)",
+    )
+    parser.add_argument(
+        "--rejudge", action="store_true",
+        help="run --judge: сбросить баллы заголовков профиля и оценить их заново "
+             "(нужно после правки target_role)",
+    )
+    parser.add_argument(
         "--group", default=None,
         help="run --scan: имя группы поиска (без него — сканируются все группы)",
+    )
+    parser.add_argument(
+        "--json", action="store_true",
+        help="chats: напечатать список ждущих чатов в stdout и выйти, не открывая браузер",
     )
     parser.add_argument("--url", default="", help="ссылка на форму для команды fill-form")
     parser.add_argument(
@@ -170,6 +195,30 @@ def main() -> None:
             raise SystemExit(2)
         print(reply_to_hr(settings, bundle, hr_text))
         return
+    if args.command == "chats":
+        store = Store(settings.db_path)
+        try:
+            pending = store.pending_notify_chats()
+            if args.profile:
+                pending = [p for p in pending if p.profile == args.profile]
+            if args.json:
+                import json as _json
+                print(_json.dumps(
+                    [
+                        {"profile": p.profile, "chat_id": p.chat_id,
+                         "employer": p.employer, "title": p.title}
+                        for p in pending
+                    ],
+                    ensure_ascii=False,
+                ))
+                return
+            from .tasks.chat_open import open_pending_chats
+            asyncio.run(_run_signalled(
+                open_pending_chats(settings, store, args.profile)
+            ))
+        finally:
+            store.close()
+        return
     if args.command == "fill-form":
         if not args.url:
             print("нужен --url со ссылкой на форму", file=sys.stderr)
@@ -198,12 +247,14 @@ def main() -> None:
         print(_json.dumps(payload, ensure_ascii=False))
         return
     else:  # run — ровно одна фаза (одно окно), запускается вручную
-        from .orchestrator import run_enrich, run_forever, run_scan
+        from .orchestrator import run_enrich, run_forever, run_judge, run_scan
         chosen = [p for p, on in (("chat", args.chat), ("apply", args.apply),
-                                  ("scan", args.scan), ("enrich", args.enrich)) if on]
+                                  ("scan", args.scan), ("enrich", args.enrich),
+                                  ("judge", args.judge)) if on]
         if len(chosen) != 1:
             parser.error(
-                "для run укажите ровно одну фазу: --chat, --apply, --scan или --enrich"
+                "для run укажите ровно одну фазу: --chat, --apply, --scan, --enrich "
+                "или --judge"
             )
         phase = chosen[0]
         if phase == "scan":
@@ -211,8 +262,12 @@ def main() -> None:
             asyncio.run(_run_signalled(run_scan(settings, bundle, group_name=args.group)))
         elif phase == "enrich":
             asyncio.run(_run_signalled(run_enrich(settings, bundle)))
+        elif phase == "judge":
+            asyncio.run(_run_signalled(run_judge(settings, bundle, rejudge=args.rejudge)))
         else:
-            asyncio.run(_run_signalled(run_forever(settings, bundle, phase=phase)))
+            asyncio.run(_run_signalled(
+                run_forever(settings, bundle, phase=phase, chat_once=args.chat_once)
+            ))
 
 
 if __name__ == "__main__":

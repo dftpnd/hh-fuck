@@ -42,6 +42,30 @@ class HhListingsOps:
     async def open_listings(self) -> None:
         await self._page.goto(self._cfg.listings_url, wait_until="domcontentloaded")
 
+    async def bump_resumes(self) -> int:
+        """Поднять резюме в поиске на странице профиля. Возвращает число поднятых.
+
+        hh разрешает подъём раз в 4 часа: пока таймер идёт, кнопки на странице нет —
+        это норма, не ошибка. Резюме может быть несколько — жмём все кнопки.
+        """
+        await self._page.goto(Sel.profile_url, wait_until="domcontentloaded")
+        buttons = self._page.locator(Sel.resume_update_button)
+        try:
+            await buttons.first.wait_for(state="visible", timeout=10000)
+        except PWTimeout:
+            logger.info("hh: подъём резюме недоступен — кнопки нет (не вышел таймер 4ч)")
+            return 0
+        bumped = 0
+        for btn in await buttons.all():
+            try:
+                await btn.click(timeout=5000)
+            except PWTimeout:
+                continue
+            bumped += 1
+            await self._page.wait_for_timeout(1000)
+        logger.info("hh: резюме поднято в поиске: {}", bumped)
+        return bumped
+
     async def read_listings(self) -> list[Listing]:
         """Собирает вакансии по ВСЕМ настроенным поискам (разные роли), дедуп по id."""
         groups = self._cfg.groups()
@@ -173,8 +197,15 @@ class HhListingsOps:
 
         Кнопки рендерит JS, поэтому ждём до ~5с появления любого из маркеров:
         «Откликнуться» (отклика нет) либо «Чат»/«Откликнуться повторно»/«Приложить
-        сопроводительное» (отклик есть). Не дождались — идём дальше: форма отклика
-        сама разберётся, а лишний AlreadyApplied выкинул бы годную вакансию."""
+        сопроводительное» (отклик есть).
+
+        Не дождались НИ ОДНОГО маркера — смотрим на описание вакансии. Есть описание
+        → страница живая, просто сменилась разметка кнопок: идём дальше, форма
+        разберётся (лишний AlreadyApplied выкинул бы годную вакансию). Нет описания →
+        вакансии нам не видно вовсе (архив, «Вам недоступна эта вакансия», разлогин):
+        такую нельзя вести на форму — переход по response_url у hh САМ создаёт отклик,
+        а без записи в историю она возвращалась бы в каждый проход (живой случай:
+        25 заходов на одну вакансию за сутки). Помечаем снятой."""
         for _ in range(10):
             if await page.locator(Sel.vacancy_responded).count() > 0:
                 logger.info("hh: на '{}' уже есть отклик — пропускаю", listing.title)
@@ -182,6 +213,13 @@ class HhListingsOps:
             if await page.locator(Sel.vacancy_apply_button).count() > 0:
                 break
             await page.wait_for_timeout(500)
+        else:
+            if await page.locator(Sel.vacancy_description).count() == 0:
+                logger.info(
+                    "hh: страница '{}' без кнопок и без описания — вакансия недоступна",
+                    listing.title,
+                )
+                raise ResponseUnavailable(listing.title)
         if await self._likely_rejection(page):
             logger.info("hh: hh прогнозирует отказ на '{}' — пропускаю", listing.title)
             raise LikelyRejection(listing.title)
@@ -242,9 +280,12 @@ class HhListingsOps:
           ждём форму дальше (hh редиректит на страницу вакансии с предупреждением,
           отклик открывается только после подтверждения).
 
-        Ничего не появилось за весь таймаут — страница в неизвестном состоянии:
-        не заполняем вслепую — мягкий пропуск (SubmitNotFound), вакансия остаётся
-        в пуле, серия таких подряд прекращает проход."""
+        Ничего не появилось за весь таймаут — разбираем два исхода. Видна плашка
+        «вы откликнулись» (чат/повторный отклик), а приложить письмо некуда → отклик
+        на вакансии УЖЕ есть и закрыт: AlreadyApplied, чтобы вакансия записалась в
+        историю и ушла из пула (иначе бот заходил на неё каждым проходом). Плашки
+        нет — страница в неизвестном состоянии: не заполняем вслепую, мягкий пропуск
+        (SubmitNotFound), вакансия остаётся в пуле, серия таких прекращает проход."""
         for _ in range(10):
             if await self._page.locator(Sel.relocation_confirm).count() > 0:
                 logger.info(
@@ -258,6 +299,12 @@ class HhListingsOps:
                 if await self._page.locator(sel).count() > 0:
                     return
             await self._page.wait_for_timeout(500)
+        if await self._page.locator(Sel.vacancy_responded).count() > 0:
+            logger.info(
+                "hh: на форме '{}' плашка «вы откликнулись» и ни одного поля — "
+                "отклик уже есть, записываю и ухожу", listing.title,
+            )
+            raise AlreadyApplied(listing.title)
         logger.warning(
             "hh: на форме '{}' не появились поля — письмо приложить нечем. "
             "Кнопки на странице: {}", listing.title, await self._dump_buttons(),

@@ -86,6 +86,9 @@ class ExampleSiteAdapter:
     async def open_listings(self) -> None:
         await self._page.goto(self._cfg.listings_url, wait_until="domcontentloaded")
 
+    async def bump_resumes(self) -> int:
+        return 0
+
     async def read_listings(self) -> list[Listing]:
         result: list[Listing] = []
         cards = await self._page.locator(self._sel.listing_card).all()

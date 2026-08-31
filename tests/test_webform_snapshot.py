@@ -2,6 +2,7 @@ from autopilot.site.webform.snapshot import (
     COLLECT_JS,
     MAX_ELEMENTS,
     MAX_LABEL,
+    has_fields,
     render,
     trim,
 )
@@ -83,3 +84,26 @@ def test_collect_js_ancestor_fallback_uses_own_text_nodes_only():
 
 def test_collect_js_rejects_overlong_label_candidates():
     assert "length<=MAXL" in COLLECT_JS
+
+
+# --- обрезка: поля анкеты и кнопки её фрейма важнее меню лендинга ---
+
+def test_trim_keeps_form_fields_pushed_out_by_landing_chrome():
+    chrome = [_el(i, kind="button", label=f"меню {i}", frame=0) for i in range(MAX_ELEMENTS)]
+    form = [_el(MAX_ELEMENTS, kind="text", label="Имя", frame=1),
+            _el(MAX_ELEMENTS + 1, kind="button", label="ОТПРАВИТЬ ЗАЯВКУ", frame=1)]
+    got = trim(chrome + form)
+    refs = [e["ref"] for e in got]
+    assert len(got) == MAX_ELEMENTS
+    assert MAX_ELEMENTS in refs and MAX_ELEMENTS + 1 in refs
+    assert refs == sorted(refs)
+
+
+def test_trim_without_fields_keeps_head_of_page():
+    src = [_el(i, kind="button", label=f"меню {i}") for i in range(MAX_ELEMENTS + 5)]
+    assert [e["ref"] for e in trim(src)] == list(range(MAX_ELEMENTS))
+
+
+def test_has_fields_ignores_buttons_only_page():
+    assert not has_fields([_el(0, kind="button", label="ОТКЛИКНУТЬСЯ")])
+    assert has_fields([_el(0, kind="button"), _el(1, kind="text")])

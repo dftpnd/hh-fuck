@@ -125,11 +125,14 @@ async def _select(handle, el: dict, value: str) -> None:
 
 
 async def apply(page, action: dict, elements: list[dict], answer, cv_path=None) -> None:
-    """Выполнить действие. Локатор строится тем же селектором и порядком, что снимок."""
+    """Выполнить действие. Локатор строится тем же селектором и порядком, что снимок.
+
+    `page` — фрейм, в котором живёт элемент (анкета часто внутри iframe), а метка
+    `data-af-ref` в нём своя, сквозной номер ref для LLM тут не годится."""
     el = _by_ref(elements, action["ref"])
     if el is None:
         return
-    handle = page.locator(f'[data-af-ref="{action["ref"]}"]')
+    handle = page.locator(f'[data-af-ref="{el.get("local", action["ref"])}"]')
     kind = action["action"]
     if kind == "fill":
         value = answer(el["label"], el.get("options") or [], "text")

@@ -41,11 +41,16 @@ _REJECT_MARKERS = (
 )
 
 
-def within_2days(when_text: str) -> bool:
-    """Активность за 2 дня по времени ячейки списка: «HH:MM»=сегодня, «вчера».
-    Старее («вт»/«24.06») — не берём."""
-    w = (when_text or "").strip().lower()
-    return ":" in w or w == "вчера"
+# Окно свежести чата: отвечаем на всё, что требует ответа не старее этого срока.
+FRESH_DAYS = 5
+
+
+def is_fresh(age_days: int) -> bool:
+    """Диалог в окне свежести (возраст ячейки ≤ FRESH_DAYS дней).
+
+    Возраст считает age_days() по тексту времени ячейки: «HH:MM»→0, «вчера»→1,
+    день недели → 2–7, «24.06» → точные дни."""
+    return age_days <= FRESH_DAYS
 
 
 def is_interview(status: str) -> bool:

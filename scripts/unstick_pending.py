@@ -19,7 +19,12 @@ from autopilot.tasks import chat_rules
 
 async def main() -> None:
     settings = Settings()
-    bundle = load_site_bundle(settings.config_path)
+    # Оверлей профиля обязателен: в нём target_role, без которого конфиг с
+    # включённым порогом судьи заголовка не валиден (см. SiteBundle).
+    bundle = load_site_bundle(
+        settings.config_path,
+        settings.config_path.parent / "profiles" / f"{settings.profile_name}.yaml",
+    )
     async with BrowserSession(
         settings.browser_profile_dir, settings.headless, settings.browser_slow_mo_ms
     ) as session:

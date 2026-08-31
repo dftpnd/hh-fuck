@@ -11,11 +11,10 @@ from playwright.async_api import Error as PlaywrightError
 
 from .. import embed
 from ..answerer import QuestionAnswerer
-from ..config import ListingsFilter, Prompts, SearchGroup
+from ..config import ListingsFilter, SearchGroup
 from ..embed import Embedder
-from ..llm import LlmUnavailable, QwenBrain
+from ..llm import LlmUnavailable
 from ..pause import PauseGate
-from ..reviewer import LetterReviewer
 from ..site.base import (
     AlreadyApplied,
     CaptchaUnsolved,
@@ -30,6 +29,7 @@ from ..site.base import (
 )
 from ..store import Store
 from .guard import ActionGuard
+from .shortlist import Shortlist
 
 # Ширина «полки» близких score: вакансии в пределах этого косинуса считаем равными
 # по релевантности, и внутри полки выше ставим более свежие (тай-брейк по дате).
@@ -39,6 +39,12 @@ _TIE_BUCKET = 0.01
 # проход: это сломанная разметка/сеть, а не вакансии. 24.07 без предохранителя бот
 # за полчаса пожёг 55 лучших кандидатов об одну сменившуюся кнопку отправки.
 _FAIL_STREAK_LIMIT = 3
+
+# Столько безрезультатных заходов на ОДНУ вакансию (форма без полей / без поля письма)
+# терпим, прежде чем снять её из пула. Такие исходы записи в историю не оставляют —
+# без этого предела вакансия возвращалась в каждый проход (живой случай: 25 заходов
+# за сутки на одну и ту же, причём переход на форму у hh сам создаёт отклик).
+_MAX_VACANCY_ATTEMPTS = 3
 
 
 def company_key(employer: str | None) -> str:
@@ -50,12 +56,11 @@ class ListingHunter:
     def __init__(
         self,
         adapter: SiteAdapter,
-        brain: QwenBrain,
         store: Store,
         guard: ActionGuard,
-        prompts: Prompts,
         flt: ListingsFilter,
-        reviewer: LetterReviewer,
+        letter: str,
+        contacts: str,
         answerer: QuestionAnswerer,
         embedder: Embedder,
         profile: str,
@@ -66,15 +71,15 @@ class ListingHunter:
         pause_gate: PauseGate | None = None,
     ) -> None:
         self._adapter = adapter
-        self._brain = brain
         self._store = store
         self._guard = guard
-        self._prompts = prompts
         self._flt = flt
-        self._title_stops = [
-            k.lower() for k in (getattr(flt, "exclude_title_keywords", None) or [])
-        ]
-        self._reviewer = reviewer
+        # Порог балла LLM-судьи заголовка (0-10). 0 — фильтр выключен: профиль без
+        # target_role работает как раньше (см. tasks.title_fit).
+        self._title_min_fit = int(getattr(flt, "title_min_fit", 0) or 0)
+        # Готовое письмо профиля: статичный шаблон + дословный блок контактов под ним.
+        # Собираем один раз — оно одинаково для всех вакансий (см. config.cover_letter).
+        self._letter = "\n\n".join(p for p in (letter.strip(), (contacts or "").strip()) if p)
         self._answerer = answerer
         self._embedder = embedder
         # Имя профиля (аккаунт) — ключ дедупа/лимита/счётчиков откликов.
@@ -83,17 +88,14 @@ class ListingHunter:
         self._profile_text = profile_text or ""
         self._min_sim = min_similarity
         self._order = apply_order
-        # Allow-list групп поиска этого профиля: из общего пула берём только вакансии
-        # своих групп. Пусто/None — весь пул (обратная совместимость).
-        self._groups = list(groups) if groups else []
-        self._pvec: np.ndarray | None = None
+        # Кого вообще имеет смысл рассматривать (группы профиля, обогащённость,
+        # порог косинуса) — общий с судьёй заголовка отбор.
+        self._shortlist = Shortlist(
+            store, embedder, profile, self._profile_text,
+            groups=list(groups) if groups else [],
+            min_similarity=min_similarity,
+        )
         self._pause = pause_gate
-
-    def _profile_vec(self) -> np.ndarray:
-        """Вектор резюме профиля (считаем один раз)."""
-        if self._pvec is None:
-            self._pvec = self._embedder.encode_one(self._profile_text)
-        return self._pvec
 
     @staticmethod
     def _vac_text(title: str, body: str) -> str:
@@ -202,6 +204,10 @@ class ListingHunter:
         logger.info("Скан «{}» завершён: в очереди группы {} (из {} в выдаче)",
                     group.name, in_queue, len(listings))
         return len(listings)
+
+    async def bump_resumes(self) -> int:
+        """Поднять резюме в поиске — делаем на старте фазы откликов."""
+        return await self._adapter.bump_resumes()
 
     async def apply_from_queue(self) -> int | None:
         """Один проход откликов: из пула профиля берём вакансии, наиболее подходящие
@@ -314,15 +320,17 @@ class ListingHunter:
                     "🚫 hh: «{}» недоступна для отклика — помечаю снятой", title
                 )
             except NoCoverLetterField:
-                # Без письма не откликаемся; не записываем — вакансия остаётся
-                # в пуле и попадёт в следующий проход.
+                # Без письма не откликаемся; в историю не пишем — вакансия остаётся
+                # в пуле и попадёт в следующий проход (до предела попыток).
                 logger.warning(
                     "✋ Без сопроводительного не откликаюсь: «{}» остаётся в пуле.",
                     title,
                 )
+                self._count_fruitless(vid, title)
             except SubmitNotFound:
                 # Письмо заполнено, а кнопки отправки нет — вёрстка/недогрузка,
-                # НЕ вина вакансии: не записываем, остаётся в пуле.
+                # НЕ вина вакансии: не записываем, остаётся в пуле (до предела попыток).
+                self._count_fruitless(vid, title)
                 fail_streak += 1
                 if fail_streak >= _FAIL_STREAK_LIMIT:
                     logger.error(
@@ -380,6 +388,19 @@ class ListingHunter:
                     handled, self._store.stats(self._profile))
         return handled
 
+    def _count_fruitless(self, vid: str, title: str) -> None:
+        """Заход кончился ничем (записи в историю нет) — считаем попытки.
+
+        Дошли до предела — снимаем вакансию из пула: раз за разом открывать её
+        форму бессмысленно и вредно (переход по response_url у hh создаёт отклик)."""
+        attempts = self._store.bump_attempt(self._profile, vid)
+        if attempts >= _MAX_VACANCY_ATTEMPTS:
+            self._store.mark_unavailable(self._profile, vid)
+            logger.warning(
+                "🚫 «{}»: {} захода подряд без результата — снимаю из пула.",
+                title, attempts,
+            )
+
     @staticmethod
     def _freshness(published: str | None) -> float:
         """Свежесть для тай-брейка: больше = свежее. Нет/битая дата → 0 (самая старая)."""
@@ -391,65 +412,52 @@ class ListingHunter:
         except (ValueError, TypeError):
             return 0.0
 
+    def _drop_by_title_fit(self, picked: list[tuple]) -> list[tuple]:
+        """Отсев по баллу судьи заголовка (r[9]); NULL — «не судили», тоже мимо.
+
+        Fail-closed сознательно: вердикта нет — молчим, а не откликаемся вслепую.
+        Молчаливое падение обратно на «эмбеддинг решит сам» вернуло бы ровно тот
+        случай, ради которого судья и заведён (фулстак на «Senior Go разработчик»).
+        Неосуждённые лечатся проходом судейства (`autopilot run --judge`).
+        """
+        low = sum(1 for _s, r in picked if r[9] is not None and r[9] < self._title_min_fit)
+        if low:
+            logger.info(
+                "Заголовок не по профилю (пропускаю): {} вакансий из шортлиста "
+                "(порог fit≥{}).", low, self._title_min_fit,
+            )
+        unjudged = sum(1 for _s, r in picked if r[9] is None)
+        self._store.set_unjudged_shortlist(self._profile, unjudged)
+        if unjudged:
+            logger.warning(
+                "⚠️ {} вакансий без вердикта по заголовку — на них не откликаюсь, "
+                "нужен проход судейства: autopilot run --judge", unjudged,
+            )
+        return [
+            (s, r) for s, r in picked
+            if r[9] is not None and r[9] >= self._title_min_fit
+        ]
+
     def _rank_candidates(self) -> list[tuple]:
-        """Кандидаты пула, отсортированные по косинусу к резюме профиля (убыв.).
+        """Кандидаты шортлиста, отсортированные по релевантности резюме (убыв.).
 
         Строки: (score, vacancy_id, group_name, title, url, body, employer).
-        Берём только вакансии групп ЭТОГО профиля (self._groups): в пуле могут
-        лежать строки чужих/старых групп (сканы до пер-профильного пула), и без
-        фильтра фулстак откликался бы на аналитика. Только обогащённые
-        (enriched=1): у необогащённых вектор считан от карточки, а не полного
-        описания, и подбор врёт — на них НЕ откликаемся, а сообщаем о них
-        (лечится проходом enrich). Ниже порога min_similarity отсекаем.
-        При БЛИЗКИХ score (в пределах одной «полки» _TIE_BUCKET) выше ставим
-        более свежие по дате публикации.
+        Кого рассматривать вообще — решает Shortlist (группы профиля, стоп-слова
+        заголовка, обогащённость, порог min_similarity); здесь остаётся отсев по
+        вердикту судьи заголовка и порядок. При БЛИЗКИХ score (в пределах одной
+        «полки» _TIE_BUCKET) выше ставим более свежие по дате публикации.
         """
-        rows = self._store.candidates_for(self._profile)
-        if self._groups:
-            foreign = sum(1 for r in rows if r[1] not in self._groups)
-            if foreign:
-                logger.info(
-                    "Вне групп профиля (пропускаю): {} вакансий из пула.", foreign,
-                )
-            rows = [r for r in rows if r[1] in self._groups]
-        if self._title_stops:
-            def stopped(title: str | None) -> bool:
-                low = (title or "").lower()
-                return any(k in low for k in self._title_stops)
-
-            dropped = sum(1 for r in rows if stopped(r[2]))
-            if dropped:
-                logger.info(
-                    "Стоп-слова заголовка (пропускаю): {} вакансий из пула.", dropped,
-                )
-            rows = [r for r in rows if not stopped(r[2])]
-        skipped = sum(1 for r in rows if not r[8])
-        if skipped:
-            logger.warning(
-                "⚠️ {} необогащённых вакансий в пуле — на них не откликаюсь, "
-                "сначала нужен проход обогащения (✨ в виджете).", skipped,
-            )
-        rows = [r for r in rows if r[8]]
-        if not rows:
+        picked = self._shortlist.candidates()
+        if self._title_min_fit > 0:
+            picked = self._drop_by_title_fit(picked)
+        if not picked:
             return []
-        mat = np.array([embed.from_blob(r[5]) for r in rows], dtype=np.float32)
-        scores = embed.cosine_scores(self._profile_vec(), mat)
-        # r[6] — published_at, r[7] — employer (могут быть None у необогащённых/старых).
+        # r[6] — published_at, r[7] — employer (могут быть None у старых строк).
         # Свежесть кладём последним полем и используем только для сортировки.
         ranked = [
-            (float(s), r[0], r[1], r[2], r[3], r[4], r[7] or "", self._freshness(r[6]))
-            for s, r in zip(scores, rows)
-            if float(s) >= self._min_sim
+            (score, r[0], r[1], r[2], r[3], r[4], r[7] or "", self._freshness(r[6]))
+            for score, r in picked
         ]
-        cut = len(rows) - len(ranked)
-        if cut:
-            # Лучший score — ДО отсева: если он сам ниже порога, значит порог задран
-            # выше потолка шкалы этого резюме, и пул не «кончился», а выкошен. Без
-            # этой строки отсев был единственным молчаливым фильтром из четырёх.
-            logger.info(
-                "Ниже порога {:.2f} (пропускаю): {} из {} вакансий (лучший score={:.3f}).",
-                self._min_sim, cut, len(rows), float(max(scores)),
-            )
         if self._order == "fresh":
             # Сначала самые свежие по дате публикации, score — вторичный тай-брейк.
             ranked.sort(key=lambda t: (t[7], round(t[0] / _TIE_BUCKET)), reverse=True)
@@ -471,20 +479,8 @@ class ListingHunter:
         # Откликаемся на всё, что прошло поиск (URL) и ключевые слова — без
         # LLM-оценки релевантности. Отсев мусора — через exclude_keywords.
 
-        # Черновик письма ПОД полное описание вакансии.
-        logger.info("💭 Пишу письмо (LLM): {}", listing.title)
-        draft = self._brain.complete(
-            system=self._prompts.listing_system,
-            user=(
-                f"Вакансия: {listing.title}\n\n"
-                f"Описание вакансии:\n{jd}\n\n"
-                "Напиши сопроводительное письмо под эту вакансию."
-            ),
-        )
-        # Второй проход: ревьюер ужимает до пары предложений в живом стиле и
-        # дописывает контакты.
-        logger.info("✂ Правлю письмо (LLM): {}", listing.title)
-        letter = self._reviewer.refine(draft, listing.title)
+        # Письмо статичное (шаблон профиля + контакты) — LLM тут не участвует.
+        letter = self._letter
         approved = await self._guard.allow(
             kind="отклик на объявление", context=listing.title, proposed=letter
         )

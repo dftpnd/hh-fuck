@@ -1,6 +1,11 @@
 import asyncio
 
-from autopilot.site.webform import fill_web_form, is_google_form, is_hh_url
+from autopilot.site.webform import (
+    collect_frames,
+    fill_web_form,
+    is_google_form,
+    is_hh_url,
+)
 from autopilot.site.webform.snapshot import COLLECT_JS
 
 
@@ -205,3 +210,80 @@ def test_stuck_without_gate_keeps_agent_reason():
     )
     assert res["status"] == "stuck"
     assert "полей" in res["reason"]
+
+
+# --- анкета внутри iframe: снимок собирается со всех видимых фреймов ---
+
+class SnapFrameElement:
+    def __init__(self, box):
+        self._box = box
+
+    async def bounding_box(self):
+        return self._box
+
+
+class SnapFrame:
+    def __init__(self, elements, box=None):
+        self._elements = elements
+        self._box = box
+
+    async def evaluate(self, script, *args):
+        return [dict(el) for el in self._elements]
+
+    async def frame_element(self):
+        return SnapFrameElement(self._box)
+
+
+class SnapPage:
+    def __init__(self, frames):
+        self.frames = frames
+
+    async def evaluate(self, script, *args):
+        return []
+
+
+def _snap_el(ref, kind, label):
+    return {"ref": ref, "kind": kind, "label": label, "options": [], "required": False,
+            "value": "", "href": "", "foreign": False}
+
+
+def test_collect_frames_merges_iframe_fields_with_through_refs():
+    main = SnapFrame([_snap_el(0, "text", "Промокод")])
+    embed = SnapFrame([_snap_el(0, "text", "Имя"), _snap_el(1, "button", "ОТПРАВИТЬ")],
+                      box={"width": 800, "height": 600})
+    elements, frames = asyncio.run(collect_frames(SnapPage([main, embed])))
+    assert [el["ref"] for el in elements] == [0, 1, 2]
+    assert [el["local"] for el in elements] == [0, 0, 1]
+    assert [el["frame"] for el in elements] == [0, 1, 1]
+    assert frames == [main, embed]
+
+
+def test_collect_frames_skips_invisible_frames():
+    main = SnapFrame([_snap_el(0, "button", "ОТКЛИКНУТЬСЯ")])
+    hidden = SnapFrame([_snap_el(0, "text", "Чат поддержки")], box={"width": 0, "height": 0})
+    elements, frames = asyncio.run(collect_frames(SnapPage([main, hidden])))
+    assert [el["label"] for el in elements] == ["ОТКЛИКНУТЬСЯ"]
+    assert frames == [main]
+
+
+def test_collect_frames_works_on_page_without_frames():
+    elements, frames = asyncio.run(collect_frames(SnapPage([])))
+    assert elements == []
+    assert len(frames) == 1
+
+
+def test_collect_frames_drops_landing_chrome_when_form_lives_in_iframe():
+    main = SnapFrame([_snap_el(0, "button", "Меню"), _snap_el(1, "button", "Блог")])
+    embed = SnapFrame([_snap_el(0, "text", "Имя"), _snap_el(1, "button", "ОТПРАВИТЬ")],
+                      box={"width": 800, "height": 600})
+    elements, frames = asyncio.run(collect_frames(SnapPage([main, embed])))
+    assert [el["label"] for el in elements] == ["Имя", "ОТПРАВИТЬ"]
+    assert frames == [embed]
+
+
+def test_collect_frames_keeps_main_frame_when_it_has_fields_too():
+    main = SnapFrame([_snap_el(0, "text", "Имя")])
+    embed = SnapFrame([_snap_el(0, "text", "Чат")], box={"width": 300, "height": 400})
+    elements, frames = asyncio.run(collect_frames(SnapPage([main, embed])))
+    assert len(elements) == 2
+    assert frames == [main, embed]

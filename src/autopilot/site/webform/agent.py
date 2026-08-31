@@ -8,7 +8,7 @@ from __future__ import annotations
 from loguru import logger
 
 from .actions import parse_action, validate
-from .snapshot import render, trim
+from .snapshot import has_fields, render, trim
 
 MAX_STEPS = 25
 STEP_MAX_TOKENS = 4096
@@ -24,12 +24,21 @@ SYSTEM_PROMPT = (
     "Сначала заполни обязательные поля, потом жми отправку. Если формы на странице нет, "
     "нажми кнопку, которая к ней ведёт. Если делать нечего — done."
 )
-_SUBMIT_WORDS = ("отправить", "submit", "откликнуться", "подать", "send", "apply")
+_SUBMIT_WORDS = ("отправить", "submit", "send")
+# Слова кнопки, которая на странице С ФОРМОЙ отправляет анкету, а на карьерном
+# лендинге только ВЕДЁТ к ней. Считать их отправкой всегда — значит на первом же
+# клике «Откликнуться» пометить анкету отправленной и уйти с нулём заполненных
+# полей (в dry-run — оборвать прогон, ничего не увидев).
+_APPLY_WORDS = ("откликнуться", "подать", "apply")
 
 
-def _looks_like_submit(el: dict) -> bool:
+def _looks_like_submit(el: dict, elements: list[dict]) -> bool:
+    if el.get("kind") != "button":
+        return False
     label = (el.get("label") or "").lower()
-    return el.get("kind") == "button" and any(w in label for w in _SUBMIT_WORDS)
+    if any(w in label for w in _SUBMIT_WORDS):
+        return True
+    return has_fields(elements) and any(w in label for w in _APPLY_WORDS)
 
 
 class FormAgent:
@@ -81,7 +90,8 @@ class FormAgent:
                 reason = "" if status != "stuck" else "агент закончил, ничего не заполнив"
                 return self._result(status, filled, reason, step)
             target = next((e for e in elements if e["ref"] == action["ref"]), None)
-            if action["action"] == "click" and target is not None and _looks_like_submit(target):
+            hits_submit = target is not None and _looks_like_submit(target, elements)
+            if action["action"] == "click" and hits_submit:
                 if not self._submit:
                     return self._result("filled", filled, "отправка отключена (dry-run)", step)
                 if submitted:
@@ -101,7 +111,7 @@ class FormAgent:
             hint = ""
             if action["action"] == "fill":
                 filled += 1
-            if action["action"] == "click" and target is not None and _looks_like_submit(target):
+            if action["action"] == "click" and hits_submit:
                 submitted = True
         return self._result(
             "submitted" if submitted else "stuck", filled,
